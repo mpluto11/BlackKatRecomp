@@ -610,7 +610,8 @@ Applies on top of `ps2recomp-vu1-blockcache.patch`. No public header changes (on
 - **GS stage** (`ps2_vu1_async.inl`): GS ops are batched (byte arena, pooled batches, default 32 ops / 256 KB)
   and the job completion is posted by the stage itself (pipelined), so the VU1 worker no longer waits for the
   stage at job end. EE-visible order unchanged (job completes after its GS work, FIFO).
-  Revert: `PS2X_GS_STAGE_PIPE=0` (wait at job end), `PS2X_GS_STAGE_BATCH=1`, `PS2X_GS_STAGE=0`.
+  Revert at the time: `PS2X_GS_STAGE_PIPE=0` (wait at job end), `PS2X_GS_STAGE_BATCH=1`, `PS2X_GS_STAGE=0`.
+  Later (CGR-7 flicker, 2026-11-27/29) the default became wait at job end; opt back in with `PS2X_GS_STAGE_PIPE=1`.
 - **IOP** (`iop_kernel.cpp/.h`): `beginNextReady` uses a cached id-ordered thread vector and one pass
   (wake due Delay threads + pick lowest priority, then lowest id) — same order as before.
   `nextWakeCycle` uses the list; `cleanupDeadThreads` early-outs. Revert: `PS2X_IOP_FASTSCHED=0`.
@@ -1271,11 +1272,11 @@ Debug additions: PS2X_IPU_TRACE=<file>; [shot] and "[spu2] first ADMA block" lin
 ## Patch series, launcher, GS internal resolution (2026-11-20)
 
 Patches: the 45 historical `patches/ps2recomp-*.patch` files do not chain. Applied in order on the pin, 32 of 45
-fail, because they were written against intermediate states. `patches/ps2recomp-series/` (0001-0005, split by file,
+fail, because they were written against intermediate states. `patches/ps2recomp-series/` (0001-0007, split by file,
 no overlaps) is generated from the submodule working tree and is what `tools/apply_patches.sh` applies
 (`--check`, `--reset [-y]`). Configure checks it (`BKR_APPLY_PATCHES`, default ON): pending patches are an error;
-local changes beyond the series are a warning. Refresh 0003 and 0005 whenever gs_gpu_backend.inl,
-gs_frontend.cpp or ps2_runtime.cpp change (see patches/README.md).
+local changes beyond the series are a warning. Refresh the patch that owns a file when that file changes
+(see patches/README.md).
 
 Launcher: `blackkat` with no args (or `--launcher`) opens a raylib + Dear ImGui (rlImGui) window.
 It saves to `$XDG_CONFIG_HOME/blackkat/config.ini`. `--play` uses the saved settings with no UI.
@@ -1624,3 +1625,13 @@ flags single presented frames that differ from both neighbours, 32x24 luma grid,
 - `PS2X_SHOT_BURST=startSec:count[:every]` writes presented frames as binary PPMs (`PS2X_SHOT_PREFIX`) for
   pan debugging. A same-process `PS2X_VK_CMP` pan and a `PS2X_VK_FRAMES=1` vs default compare did not show
   a Vulkan-only palm-trunk ghost; two frames in flight is not the cause of the leftover OBS trail.
+
+## Save states, audio concealment / crackle, hill flicker, RTC JST (CGR-6 / CGR-7, 2026-11-26–29)
+
+How to use F8/F9, `PS2X_SAVESTATE_PATH`, and the default `~/.local/share/blackkat/savestates` directory: [docs/savestate.md](../docs/savestate.md).
+
+- **Save states (CGR-6).** F8 dumps `dump_<vsync>.bkss` (unique tick, re-armed after a load). F9 loads last dump, else `PS2X_SAVESTATE_LOAD`, else the newest valid `.bkss` in the save dir. Format `BKSS` v2 with optional VIFX. Verified in-process: F8 deferred for liveInv then saved, F9 loaded (~115–124 ms). After a full relaunch, F9 still finds the newest file in the dir (or `PS2X_SAVESTATE_LOAD`).
+- **Audio (CGR-7).** SPU2 host output keeps `kTarget=12288` / `kHigh=14336` (skip-ahead). Short underruns hold the last sample and stay primed; a slow 0.9985 fade starts only after ~40 ms. `PS2X_IOP_AUDIO_CATCHUP` (default on) gives the IOP extra cycles when the ring is below 3/4 target, which covers the savestate load hitch (underruns=0). Steady-play crackle was a one-sample splice at the start of ~16% of ADMA 512-frame blocks (sample 0 continues the previous block, sample 1 jumps). `Spu2Out::push` crossfades 96 samples from the previous frame into the new block when `|s[1]−s[0]|` > 600. After the fix, `|b1−b0|` >800 went 15.8% → 0 and monitor clicks 1.9/s → 0.1/s. Catch-up / concealment are not the source of that crackle and stay in for real slowdowns and load gaps.
+- **Hill flicker (async on).** Terrain triangles on the Ape Island hill (dump_4690, Vulkan scale 3) flickered from EE/VU1/GS overlap. `PS2X_GS_STAGE_PIPE` now defaults to off (wait at job end; opt in with `=1`). Vulkan `begin()` always `waitAllLocked()` so the other slot cannot overwrite textures the previous frame is still sampling. Mid-frame `kickLocked()` submits are chained with semaphores, because a fence on the last submit does not cover earlier unfenced queue work (that leftover caused an intermittent 3-present darker mid-burst glitch). `PS2X_VU1_ASYNC` stays on. first-30 mid-slope range>20 is at or better than `PS2X_VU1_ASYNC=0` (~4%); game flips stay ~29 /s. A two-frame residual can still grow over a long burst from slow brightness drift.
+- **RTC.** `sceCdReadClock` returns JST (UTC+9). The game then applies `GetOsdConfigParam`'s timezone (from the host). Returning host local time made the in-game save-menu clock 7 hours off in Europe/Athens.
+- **Patches.** `patches/ps2recomp-series/` 0002–0006 refreshed from the tested tree; new `0007-savestate-rtc.patch` (savestate sources, CDVD hooks, RTC). Pin unchanged. `BLACKKAT_KEYSCRIPT` accepts `f8`/`f9`. No public headers were added except `runtime/ps2_savestate.h`.

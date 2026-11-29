@@ -1,0 +1,2013 @@
+diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+index ad58fb4e436d8a411053512855a6276382e8f6a2..b8e09019c503e984454c82891b50161f948c7451 100644
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+@@ -18,6 +18,8 @@
+ #include <utility>
+ #include <vector>
+ 
++extern "C" void ps2x_ss_store_bytes(int kind, const uint8_t *p, size_t n);
++
+ namespace ps2x::iop::detail
+ {
+     namespace
+@@ -151,6 +153,10 @@ namespace ps2x::iop::detail
+             std::memcpy(destination + 33u, identifier, identifierSize);
+             return recordSize;
+         }
++
++        void *g_ssCdvd = nullptr;
++        void (*g_ssCdvdSnap)(void *) = nullptr;
++        void (*g_ssCdvdApply)(void *, const uint8_t *, size_t) = nullptr;
+     }
+ 
+     class IopCdvd::Impl
+@@ -175,13 +181,73 @@ namespace ps2x::iop::detail
+             std::vector<size_t> children;
+         };
+ 
++        void snapshotForSavestate() const
++        {
++            uint32_t words[12] = {};
++            words[0] = 2u;
++            words[1] = currentLsn;
++            words[2] = mediaMode;
++            words[3] = lastError;
++            words[4] = streamFlag;
++            words[5] = lastReadTimeout;
++            words[6] = initialized ? 1u : 0u;
++            words[7] = static_cast<uint32_t>(interruptEventFlagId);
++            words[8] = volumeSectors;
++            words[9] = static_cast<uint32_t>(imageHandle & 0xFFFFFFFFu);
++            words[10] = lastReadLsn;
++            words[11] = lastReadSectors;
++            uint8_t buf[56];
++            std::memcpy(buf, words, 48);
++            const uint64_t handle = imageHandle;
++            std::memcpy(buf + 48, &handle, 8);
++            ps2x_ss_store_bytes(2, buf, 56);
++        }
++
++        void applyFromSavestate(const uint8_t *p, size_t n)
++        {
++            if (!p || n < 48)
++                return;
++            uint32_t words[12] = {};
++            const size_t wc = std::min(n, sizeof(words));
++            std::memcpy(words, p, wc >= 48 ? 48 : wc);
++            currentLsn = words[1];
++            mediaMode = words[2];
++            lastError = words[3];
++            streamFlag = words[4];
++            lastReadTimeout = words[5];
++            initialized = words[6] != 0u;
++            interruptEventFlagId = static_cast<int>(words[7]);
++            volumeSectors = words[8];
++            if (n >= 56)
++            {
++                std::memcpy(&imageHandle, p + 48, 8);
++                lastReadLsn = words[10];
++                lastReadSectors = words[11];
++            }
++            else if (n >= 48)
++                std::memcpy(&imageHandle, p + 40, 8);
++        }
++
+         Impl(IopHost &hostRef, IopMemory &memoryRef, IopKernel &kernelRef)
+             : host(hostRef), memory(memoryRef), kernel(kernelRef)
+         {
++            g_ssCdvd = this;
++            g_ssCdvdSnap = [](void *p) {
++                static_cast<Impl *>(p)->snapshotForSavestate();
++            };
++            g_ssCdvdApply = [](void *p, const uint8_t *b, size_t n) {
++                static_cast<Impl *>(p)->applyFromSavestate(b, n);
++            };
+         }
+ 
+         ~Impl()
+         {
++            if (g_ssCdvd == this)
++            {
++                g_ssCdvd = nullptr;
++                g_ssCdvdSnap = nullptr;
++                g_ssCdvdApply = nullptr;
++            }
+             closeFiles();
+         }
+ 
+@@ -192,6 +258,8 @@ namespace ps2x::iop::detail
+             initialized = false;
+             mediaMode = 0u;
+             currentLsn = 0u;
++            lastReadLsn = 0u;
++            lastReadSectors = 0u;
+             lastError = kCdvdErrorNone;
+             streamFlag = 0u;
+             lastReadTimeout = 0u;
+@@ -704,6 +772,9 @@ namespace ps2x::iop::detail
+                 return false;
+             }
+             lastError = kCdvdErrorNone;
++            lastReadLsn = lsn;
++            lastReadSectors = sectors;
++            currentLsn = lsn + sectors;
+             return true;
+         }
+ 
+@@ -715,6 +786,8 @@ namespace ps2x::iop::detail
+         bool initialized = false;
+         uint32_t mediaMode = 0u;
+         uint32_t currentLsn = 0u;
++        uint32_t lastReadLsn = 0u;
++        uint32_t lastReadSectors = 0u;
+         uint32_t lastError = kCdvdErrorNone;
+         uint32_t streamFlag = 0u;
+         uint32_t lastReadTimeout = 0u;
+@@ -748,4 +821,15 @@ namespace ps2x::iop::detail
+     {
+         return m_impl->takeCompletionCallback();
+     }
++
++    extern "C" void ps2x_ss_pull_cdvd(void)
++    {
++        if (g_ssCdvd && g_ssCdvdSnap)
++            g_ssCdvdSnap(g_ssCdvd);
++    }
++    extern "C" void ps2x_ss_apply_cdvd(const uint8_t *p, size_t n)
++    {
++        if (g_ssCdvd && g_ssCdvdApply && p && n)
++            g_ssCdvdApply(g_ssCdvd, p, n);
++    }
+ }
+diff --git a/ps2xRuntime/include/runtime/ps2_savestate.h b/ps2xRuntime/include/runtime/ps2_savestate.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a10c04b357f85785605f9f7eeeb71219089b7e8
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_savestate.h
+@@ -0,0 +1,73 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <vector>
++
++class PS2Runtime;
++class EeScheduler;
++
++// CGR-6 savestate. v0 was dump-only (file version 1). v1 loader uses file
++// version 2 (adds EEXX = full EE thread contexts + scheduler tables).
++// No load of a version-1 dump: it lacks restorable EE contexts.
++// File version stays 2; optional VIFX (vif0/vif1 regs, PATH3 mask, dma_regs)
++// is packed and applied when present. Older v2 dumps lack it.
++//
++// Triggers:
++//   PS2X_SAVESTATE_DUMP=<vsyncTick> | t<seconds> | t=<seconds>
++//   PS2X_SAVESTATE_LOAD=<file>       restore once at the vsync safe point
++//   F8  request dump on next EE vsync (repeatable; each F8 writes a new file)
++//   F9  request load on next EE vsync (explicit path, else last dump this
++//       process, else LOAD, else the newest valid .bkss in the save location).
++//       Queued until the first host present / vsync safe point; not dropped.
++//   PS2X_SAVESTATE_PATH=<file or dir>  default $XDG_DATA_HOME/blackkat/savestates
++//       (or $HOME/.local/share/blackkat/savestates, else /tmp/bk/cgr6)
++//       as dump_<tick>.bkss. Never written under a memory-card path
++//       (mc0 / BASLUS-20365).
++//
++// Safe point: VBlankStart, after completeVSync, VU1/GIF drained.
++// IOP is stepped from the EE thread (no IOP std::thread), so it is already
++// at a timeslice end here. Resume is lookupFunction(pc) from EeScheduler::run.
++
++namespace ps2x_savestate
++{
++    static constexpr uint32_t kMagic = 0x53534B42u; // 'BKSS' little-endian
++    static constexpr uint32_t kVersion = 2u;
++
++    void requestDump() noexcept;
++    void requestLoad(const char *path = nullptr) noexcept;
++    void maybeDumpAtVsync(PS2Runtime &rt, EeScheduler &sched, uint64_t vsyncTick,
++                          const std::function<void(std::vector<uint8_t> &)> &packEe);
++    void maybeLoadAtVsync(PS2Runtime &rt, EeScheduler &sched, uint64_t vsyncTick,
++                          const std::function<bool(const uint8_t *, size_t)> &unpackEe);
++
++    bool auxWanted() noexcept;
++    void storeVram(const uint8_t *p, size_t n);
++    void storeSpu2(const uint16_t *halfwords, size_t count);
++    void storeIopKernel(const uint8_t *p, size_t n);
++    void storeCdvd(const uint8_t *p, size_t n);
++
++    void pullSpu2();
++    void pullIopKernel();
++    void pullCdvd();
++    void pullIopHw();
++    void pullSpuVoices();
++    void pullGsState();
++
++    bool hostPresented() noexcept;
++    void noteHostPresented() noexcept;
++
++    // Defined in the TUs that can see the private state (via extern C).
++    void applySpu2(const uint16_t *halfwords, size_t count);
++    void applyIopKernel(const uint8_t *p, size_t n);
++    void applyCdvd(const uint8_t *p, size_t n);
++    void applyVram(const uint8_t *p, size_t n);
++    void invalidateGsCaches();
++    void applyIopHw(const uint8_t *p, size_t n);
++    void applySpuVoices(const uint8_t *p, size_t n);
++    void storeIopHw(const uint8_t *p, size_t n);
++    void storeSpuVoices(const uint8_t *p, size_t n);
++    void storeGsState(const uint8_t *p, size_t n);
++    void applyGsState(const uint8_t *p, size_t n);
++}
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+index 56a978eae4fb3141800583e6c734598b06fd5a38..bdd6076772f222c869671f8cd463ce4767825192 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+@@ -517,23 +517,28 @@ namespace ps2_stubs
+             return;
+         }
+ 
+-        std::time_t now = std::time(nullptr);
+-        std::tm localTm{};
++        // Hardware RTC is JST (UTC+9). Games convert to local using GetOsdConfigParam's
++        // timezone field (minutes from GMT), which we already initialize from the host TZ
++        // (Europe/Athens = +120 in winter). Returning local time here made in-game save
++        // clocks 7 hours off in Athens: display = RTC + (tz - 540 min).
++        const std::time_t now = std::time(nullptr);
++        const std::time_t jst = now + 9 * 60 * 60;
++        std::tm jstTm{};
+ #ifdef _WIN32
+-        localtime_s(&localTm, &now);
++        gmtime_s(&jstTm, &jst);
+ #else
+-        localtime_r(&now, &localTm);
++        gmtime_r(&jst, &jstTm);
+ #endif
+ 
+         // sceCdCLOCK format (BCD fields).
+         clockData[0] = 0;
+-        clockData[1] = toBcd(static_cast<uint32_t>(localTm.tm_sec));
+-        clockData[2] = toBcd(static_cast<uint32_t>(localTm.tm_min));
+-        clockData[3] = toBcd(static_cast<uint32_t>(localTm.tm_hour));
++        clockData[1] = toBcd(static_cast<uint32_t>(jstTm.tm_sec));
++        clockData[2] = toBcd(static_cast<uint32_t>(jstTm.tm_min));
++        clockData[3] = toBcd(static_cast<uint32_t>(jstTm.tm_hour));
+         clockData[4] = 0;
+-        clockData[5] = toBcd(static_cast<uint32_t>(localTm.tm_mday));
+-        clockData[6] = toBcd(static_cast<uint32_t>(localTm.tm_mon + 1));
+-        clockData[7] = toBcd(static_cast<uint32_t>((localTm.tm_year + 1900) % 100));
++        clockData[5] = toBcd(static_cast<uint32_t>(jstTm.tm_mday));
++        clockData[6] = toBcd(static_cast<uint32_t>(jstTm.tm_mon + 1));
++        clockData[7] = toBcd(static_cast<uint32_t>((jstTm.tm_year + 1900) % 100));
+         setReturnS32(ctx, 1);
+     }
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_savestate.cpp b/ps2xRuntime/src/lib/ps2_savestate.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d7b16e94815a2513135ed9ce340a3727165c96a
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_savestate.cpp
+@@ -0,0 +1,1240 @@
++#include "runtime/ps2_savestate.h"
++
++#include "ps2_runtime.h"
++#include "runtime/ee_scheduler.h"
++#include "runtime/ps2_memory.h"
++#include "runtime/ps2_vu1.h"
++#include "runtime/gs/gs_frontend.h"
++#include "ps2_vu1_async.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <functional>
++#include <exception>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <sys/stat.h>
++#include <dirent.h>
++#include <unistd.h>
++#include <vector>
++#include <unordered_map>
++
++namespace ps2x_savestate
++{
++    namespace
++    {
++        std::atomic<bool> g_userRequest{false};
++        std::atomic<bool> g_loadRequest{false};
++        std::atomic<bool> g_dumped{false};
++        std::atomic<bool> g_loaded{false};
++        std::atomic<bool> g_loadFailed{false};
++        std::atomic<bool> g_auxWanted{false};
++        std::atomic<bool> g_presented{false};
++        std::atomic<bool> g_loadWaitLogged{false};
++        std::string g_loadPath;
++        std::string g_lastDumpPath;
++        std::mutex g_pathMu;
++        std::vector<uint8_t> g_iophw;
++        std::vector<uint8_t> g_spuv;
++        std::vector<uint8_t> g_gsst;
++
++        std::mutex g_auxMu;
++        std::vector<uint8_t> g_vram;
++        std::vector<uint8_t> g_spu2;
++        std::vector<uint8_t> g_iopk;
++        std::vector<uint8_t> g_cdvd;
++
++        uint32_t crc32(const void *data, size_t n)
++        {
++            static uint32_t tab[256];
++            static std::once_flag once;
++            std::call_once(once, []() {
++                for (uint32_t i = 0; i < 256; ++i)
++                {
++                    uint32_t c = i;
++                    for (int k = 0; k < 8; ++k)
++                        c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
++                    tab[i] = c;
++                }
++            });
++            uint32_t c = 0xFFFFFFFFu;
++            const auto *p = static_cast<const uint8_t *>(data);
++            for (size_t i = 0; i < n; ++i)
++                c = tab[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
++            return c ^ 0xFFFFFFFFu;
++        }
++
++        bool badPath(const std::string &path)
++        {
++            if (path.find("BASLUS-20365") != std::string::npos)
++                return true;
++            if (path.find("/mc0/") != std::string::npos || path.find("/mc1/") != std::string::npos)
++                return true;
++            if (path.find("PS2 recomps/BlackKatRecomp/game/mc") != std::string::npos)
++                return true;
++            return false;
++        }
++
++        void mkdirParents(const std::string &path)
++        {
++            std::string cur;
++            for (size_t i = 0; i < path.size(); ++i)
++            {
++                cur.push_back(path[i]);
++                if (path[i] == '/' && cur.size() > 1)
++                    mkdir(cur.c_str(), 0775);
++            }
++            if (!cur.empty() && cur.back() != '/')
++                mkdir(cur.c_str(), 0775);
++        }
++
++
++        void logVif1(const char *what, const VIFRegisters &v, bool path3)
++        {
++            std::fprintf(stderr, "[savestate] %s vif1 base=%x ofst=%x tops=%x top=%x itops=%x itop=%x dbf=%u cycle=%x mode=%x mask=%x stat=%x path3=%d\n",
++                         what, v.base, v.ofst, v.tops, v.top, v.itops, v.itop,
++                         (v.stat >> 7) & 1u, v.cycle, v.mode, v.mask, v.stat, path3 ? 1 : 0);
++        }
++
++        std::vector<uint8_t> packVifx(PS2Memory &mem)
++        {
++            std::vector<uint8_t> b;
++            auto a32 = [&](uint32_t v) {
++                const auto *p = reinterpret_cast<const uint8_t *>(&v);
++                b.insert(b.end(), p, p + 4);
++            };
++            auto bytes = [&](const void *p, size_t n) {
++                const auto *q = static_cast<const uint8_t *>(p);
++                b.insert(b.end(), q, q + n);
++            };
++            a32(1u);
++            bytes(&mem.vif0_regs, sizeof(mem.vif0_regs));
++            bytes(&mem.vif1_regs, sizeof(mem.vif1_regs));
++            a32(mem.m_path3Masked ? 1u : 0u);
++            bytes(mem.dma_regs, sizeof(mem.dma_regs));
++            a32(mem.m_vif1PendingPath2ImageQwc);
++            a32(mem.m_vif1PendingPath2DirectHl ? 1u : 0u);
++            logVif1("vifx pack", mem.vif1_regs, mem.m_path3Masked);
++            return b;
++        }
++
++        void applyVifx(PS2Memory &mem, const uint8_t *p, size_t n)
++        {
++            if (!p || n < 4u + 2u * sizeof(VIFRegisters) + 4u)
++            {
++                std::fprintf(stderr, "[savestate] vifx unpack truncated (%zu)\n", n);
++                return;
++            }
++            size_t o = 0;
++            auto r32 = [&]() -> uint32_t {
++                uint32_t v = 0;
++                std::memcpy(&v, p + o, 4);
++                o += 4;
++                return v;
++            };
++            auto take = [&](void *d, size_t k) -> bool {
++                if (o + k > n)
++                    return false;
++                std::memcpy(d, p + o, k);
++                o += k;
++                return true;
++            };
++            const uint32_t ver = r32();
++            if (ver != 1u)
++            {
++                std::fprintf(stderr, "[savestate] vifx version %u not supported\n", ver);
++                return;
++            }
++            if (!take(&mem.vif0_regs, sizeof(mem.vif0_regs))) return;
++            if (!take(&mem.vif1_regs, sizeof(mem.vif1_regs))) return;
++            if (o + 4 > n) return;
++            mem.m_path3Masked = r32() != 0u;
++            if (o + sizeof(mem.dma_regs) <= n)
++                take(mem.dma_regs, sizeof(mem.dma_regs));
++            if (o + 8 <= n)
++            {
++                mem.m_vif1PendingPath2ImageQwc = r32();
++                mem.m_vif1PendingPath2DirectHl = r32() != 0u;
++            }
++            logVif1("vifx unpack", mem.vif1_regs, mem.m_path3Masked);
++        }
++
++        std::string defaultSaveDir()
++        {
++            if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && xdg[0])
++                return std::string(xdg) + "/blackkat/savestates";
++            if (const char *home = std::getenv("HOME"); home && home[0])
++                return std::string(home) + "/.local/share/blackkat/savestates";
++            return "/tmp/bk/cgr6";
++        }
++
++        // PS2X_SAVESTATE_PATH if set (directory or a single-slot file), else the
++        // persistent default. Never a memory-card path (callers still check badPath).
++        std::string saveLocation()
++        {
++            if (const char *e = std::getenv("PS2X_SAVESTATE_PATH"); e && e[0])
++                return std::string(e);
++            return defaultSaveDir();
++        }
++
++        bool locationIsDir(const std::string &path, const char *pathEnv)
++        {
++            struct stat st{};
++            if (stat(path.c_str(), &st) == 0)
++                return S_ISDIR(st.st_mode);
++            if (!pathEnv || !pathEnv[0])
++                return true;
++            return !path.empty() && path.back() == '/';
++        }
++
++        uint32_t tagFour(const char *s)
++        {
++            return static_cast<uint32_t>(static_cast<unsigned char>(s[0])) |
++                   (static_cast<uint32_t>(static_cast<unsigned char>(s[1])) << 8) |
++                   (static_cast<uint32_t>(static_cast<unsigned char>(s[2])) << 16) |
++                   (static_cast<uint32_t>(static_cast<unsigned char>(s[3])) << 24);
++        }
++
++        // True if the file is a loadable v2+ BKSS: magic, version, section CRCs,
++        // and a complete EEXX (layout 1, liveInv 0).
++        bool validBkss(const std::string &path)
++        {
++            if (path.empty() || badPath(path))
++                return false;
++            FILE *f = std::fopen(path.c_str(), "rb");
++            if (!f)
++                return false;
++            if (std::fseek(f, 0, SEEK_END) != 0)
++            {
++                std::fclose(f);
++                return false;
++            }
++            const long sz = std::ftell(f);
++            if (sz < 16)
++            {
++                std::fclose(f);
++                return false;
++            }
++            if (std::fseek(f, 0, SEEK_SET) != 0)
++            {
++                std::fclose(f);
++                return false;
++            }
++            std::vector<uint8_t> file(static_cast<size_t>(sz));
++            if (std::fread(file.data(), 1, file.size(), f) != file.size())
++            {
++                std::fclose(f);
++                return false;
++            }
++            std::fclose(f);
++
++            uint32_t magic = 0, ver = 0, nsec = 0;
++            std::memcpy(&magic, file.data(), 4);
++            std::memcpy(&ver, file.data() + 4, 4);
++            std::memcpy(&nsec, file.data() + 12, 4);
++            if (magic != kMagic || ver < 2)
++                return false;
++
++            size_t off = 16;
++            bool haveEexx = false;
++            uint32_t eexxLayout = 0, eexxLiveInv = 0;
++            size_t eexxSize = 0;
++            const uint32_t eexxTag = tagFour("EEXX");
++            for (uint32_t i = 0; i < nsec; ++i)
++            {
++                if (off + 12 > file.size())
++                    return false;
++                uint32_t tag = 0, size = 0, crc = 0;
++                std::memcpy(&tag, file.data() + off, 4);
++                std::memcpy(&size, file.data() + off + 4, 4);
++                std::memcpy(&crc, file.data() + off + 8, 4);
++                off += 12;
++                if (off + size > file.size())
++                    return false;
++                if (crc32(file.data() + off, size) != crc)
++                    return false;
++                if (tag == eexxTag)
++                {
++                    haveEexx = true;
++                    eexxSize = size;
++                    if (size >= 20)
++                    {
++                        std::memcpy(&eexxLayout, file.data() + off, 4);
++                        std::memcpy(&eexxLiveInv, file.data() + off + 16, 4);
++                    }
++                }
++                off += size;
++            }
++            return haveEexx && eexxSize >= 20 && eexxLayout == 1u && eexxLiveInv == 0u;
++        }
++
++        bool endsWithBkss(const char *name)
++        {
++            if (!name)
++                return false;
++            const size_t n = std::strlen(name);
++            return n >= 5 && std::strcmp(name + (n - 5), ".bkss") == 0;
++        }
++
++        // Newest valid .bkss in the save location (PATH dir / single-slot file /
++        // default dir). Tie-break equal mtimes by name.
++        std::string findNewestValidBkss()
++        {
++            const std::string loc = saveLocation();
++            if (loc.empty() || badPath(loc))
++                return {};
++            const char *env = std::getenv("PS2X_SAVESTATE_PATH");
++            if (!locationIsDir(loc, env))
++            {
++                struct stat st{};
++                if (stat(loc.c_str(), &st) == 0 && S_ISREG(st.st_mode) && validBkss(loc))
++                    return loc;
++                return {};
++            }
++            std::string dir = loc;
++            if (!dir.empty() && dir.back() == '/')
++                dir.pop_back();
++            DIR *d = ::opendir(dir.c_str());
++            if (!d)
++                return {};
++            std::string best;
++            timespec bestTs{0, 0};
++            while (dirent *ent = ::readdir(d))
++            {
++                if (!endsWithBkss(ent->d_name))
++                    continue;
++                const std::string cand = dir + "/" + ent->d_name;
++                struct stat cs{};
++                if (stat(cand.c_str(), &cs) != 0 || !S_ISREG(cs.st_mode))
++                    continue;
++                if (!validBkss(cand))
++                    continue;
++                const timespec ts = cs.st_mtim;
++                const bool newer = best.empty() ||
++                                   ts.tv_sec > bestTs.tv_sec ||
++                                   (ts.tv_sec == bestTs.tv_sec && ts.tv_nsec > bestTs.tv_nsec) ||
++                                   (ts.tv_sec == bestTs.tv_sec && ts.tv_nsec == bestTs.tv_nsec && cand > best);
++                if (newer)
++                {
++                    best = cand;
++                    bestTs = ts;
++                }
++            }
++            ::closedir(d);
++            if (!best.empty())
++                std::fprintf(stderr, "[savestate] F9 newest valid %s\n", best.c_str());
++            return best;
++        }
++
++        std::string outputPath(uint64_t tick)
++        {
++            const char *e = std::getenv("PS2X_SAVESTATE_PATH");
++            std::string path = saveLocation();
++            if (badPath(path))
++                return {};
++            const bool asDir = locationIsDir(path, e);
++            if (asDir)
++            {
++                if (!path.empty() && path.back() == '/')
++                    path.pop_back();
++                mkdirParents(path);
++                path += "/dump_" + std::to_string(tick) + ".bkss";
++            }
++            else
++            {
++                const auto slash = path.rfind('/');
++                if (slash != std::string::npos && slash > 0)
++                    mkdirParents(path.substr(0, slash));
++            }
++            return path;
++        }
++
++        bool parseTrigger(uint64_t vsyncTick, bool *outWant)
++        {
++            *outWant = false;
++            if (g_userRequest.exchange(false, std::memory_order_acq_rel))
++            {
++                *outWant = true;
++                return true;
++            }
++            static int mode = -1; // -1 unparsed, 0 off, 1 vsync, 2 seconds
++            static uint64_t threshold = 0;
++            static std::chrono::steady_clock::time_point t0{};
++            static bool t0set = false;
++            if (mode < 0)
++            {
++                const char *e = std::getenv("PS2X_SAVESTATE_DUMP");
++                mode = 0;
++                if (e && e[0])
++                {
++                    const char *p = e;
++                    if (p[0] == 't' || p[0] == 'T')
++                    {
++                        ++p;
++                        if (*p == '=')
++                            ++p;
++                        threshold = static_cast<uint64_t>(std::strtoull(p, nullptr, 10));
++                        mode = 2;
++                    }
++                    else
++                    {
++                        threshold = static_cast<uint64_t>(std::strtoull(p, nullptr, 10));
++                        mode = 1;
++                    }
++                }
++            }
++            if (!t0set)
++            {
++                t0 = std::chrono::steady_clock::now();
++                t0set = true;
++            }
++            if (mode == 1 && vsyncTick >= threshold && threshold > 0)
++            {
++                *outWant = true;
++                return true;
++            }
++            if (mode == 2 && threshold > 0)
++            {
++                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++                if (sec + 0.001 >= static_cast<double>(threshold))
++                {
++                    *outWant = true;
++                    return true;
++                }
++            }
++            return true;
++        }
++
++        bool writeU32(FILE *f, uint32_t v)
++        {
++            return std::fwrite(&v, 4, 1, f) == 1;
++        }
++
++        bool writeSection(FILE *f, uint32_t tag, const void *data, size_t n)
++        {
++            const uint32_t size = static_cast<uint32_t>(n);
++            const uint32_t crc = crc32(data, n);
++            if (!writeU32(f, tag) || !writeU32(f, size) || !writeU32(f, crc))
++                return false;
++            if (n && std::fwrite(data, 1, n, f) != n)
++                return false;
++            return true;
++        }
++
++        uint32_t fourcc(const char s[5])
++        {
++            return static_cast<uint32_t>(static_cast<unsigned char>(s[0])) |
++                   (static_cast<uint32_t>(static_cast<unsigned char>(s[1])) << 8) |
++                   (static_cast<uint32_t>(static_cast<unsigned char>(s[2])) << 16) |
++                   (static_cast<uint32_t>(static_cast<unsigned char>(s[3])) << 24);
++        }
++
++        void appendU32(std::vector<uint8_t> &b, uint32_t v)
++        {
++            const auto *p = reinterpret_cast<const uint8_t *>(&v);
++            b.insert(b.end(), p, p + 4);
++        }
++        void appendU64(std::vector<uint8_t> &b, uint64_t v)
++        {
++            const auto *p = reinterpret_cast<const uint8_t *>(&v);
++            b.insert(b.end(), p, p + 8);
++        }
++    } // namespace
++
++    void requestDump() noexcept
++    {
++        // Each F8 must be able to dump again after a previous save or load.
++        // maybeDumpAtVsync otherwise returns early on g_dumped (one-shot env trigger).
++        g_dumped.store(false, std::memory_order_release);
++        g_userRequest.store(true, std::memory_order_release);
++    }
++
++    void requestLoad(const char *path) noexcept
++    {
++        if (path && path[0])
++        {
++            std::lock_guard<std::mutex> lock(g_pathMu);
++            g_loadPath = path;
++        }
++        // Allow a mid-run F9 (or a second LOAD) after a successful earlier load.
++        g_loadFailed.store(false, std::memory_order_release);
++        g_loaded.store(false, std::memory_order_release);
++        g_loadRequest.store(true, std::memory_order_release);
++    }
++
++    bool auxWanted() noexcept
++    {
++        return g_auxWanted.load(std::memory_order_acquire);
++    }
++
++    void storeVram(const uint8_t *p, size_t n)
++    {
++        std::lock_guard<std::mutex> lock(g_auxMu);
++        g_vram.assign(p, p + n);
++    }
++    void storeSpu2(const uint16_t *halfwords, size_t count)
++    {
++        std::lock_guard<std::mutex> lock(g_auxMu);
++        const auto *b = reinterpret_cast<const uint8_t *>(halfwords);
++        g_spu2.assign(b, b + count * 2);
++    }
++    void storeIopKernel(const uint8_t *p, size_t n)
++    {
++        std::lock_guard<std::mutex> lock(g_auxMu);
++        g_iopk.assign(p, p + n);
++    }
++    void storeCdvd(const uint8_t *p, size_t n)
++    {
++        std::lock_guard<std::mutex> lock(g_auxMu);
++        g_cdvd.assign(p, p + n);
++    }
++    void storeIopHw(const uint8_t *p, size_t n)
++    {
++        std::lock_guard<std::mutex> lock(g_auxMu);
++        g_iophw.assign(p, p + n);
++    }
++    void storeSpuVoices(const uint8_t *p, size_t n)
++    {
++        std::lock_guard<std::mutex> lock(g_auxMu);
++        g_spuv.assign(p, p + n);
++    }
++    void storeGsState(const uint8_t *p, size_t n)
++    {
++        std::lock_guard<std::mutex> lock(g_auxMu);
++        g_gsst.assign(p, p + n);
++    }
++
++    bool hostPresented() noexcept
++    {
++        return g_presented.load(std::memory_order_acquire);
++    }
++    void noteHostPresented() noexcept
++    {
++        g_presented.store(true, std::memory_order_release);
++    }
++
++    void maybeDumpAtVsync(PS2Runtime &rt, EeScheduler &sched, uint64_t vsyncTick,
++                          const std::function<void(std::vector<uint8_t> &)> &packEe)
++    {
++        if (g_dumped.load(std::memory_order_acquire))
++            return;
++        bool want = false;
++        if (!parseTrigger(vsyncTick, &want) || !want)
++            return;
++        if (g_dumped.exchange(true, std::memory_order_acq_rel))
++            return;
++
++        const auto tStart = std::chrono::steady_clock::now();
++        try
++        {
++            ps2x_vu1async::drain(rt.memory(), "savestate-dump");
++
++            g_auxWanted.store(true, std::memory_order_release);
++            rt.gs().refreshDisplaySnapshot();
++            pullSpu2();
++            pullIopKernel();
++            pullCdvd();
++            pullIopHw();
++            pullSpuVoices();
++            pullGsState();
++            g_auxWanted.store(false, std::memory_order_release);
++
++            PS2Memory &mem = rt.memory();
++            const uint8_t *ram = mem.getRDRAM();
++            const uint8_t *spr = mem.getScratchpad();
++            const uint8_t *vu0c = mem.getVU0Code();
++            const uint8_t *vu0d = mem.getVU0Data();
++            const uint8_t *vu1c = mem.getVU1Code();
++            const uint8_t *vu1d = mem.getVU1Data();
++
++            std::vector<uint8_t> iopRam(2u * 1024u * 1024u, 0);
++            const bool iopOk = rt.readIopMemory(0, iopRam.data(), iopRam.size());
++            if (!iopOk)
++                iopRam.clear();
++
++            std::vector<uint8_t> ioBlob;
++            appendU32(ioBlob, static_cast<uint32_t>(mem.m_ioRegisters.size()));
++            for (const auto &[addr, val] : mem.m_ioRegisters)
++            {
++                appendU32(ioBlob, addr);
++                appendU32(ioBlob, val);
++            }
++
++            uint64_t gsPacked[20]{};
++            const GSRegisters &gsr = mem.gs();
++            gsPacked[0] = gsr.pmode;
++            gsPacked[1] = gsr.smode1;
++            gsPacked[2] = gsr.smode2;
++            gsPacked[3] = gsr.srfsh;
++            gsPacked[4] = gsr.synch1;
++            gsPacked[5] = gsr.synch2;
++            gsPacked[6] = gsr.syncv;
++            gsPacked[7] = gsr.dispfb1;
++            gsPacked[8] = gsr.display1;
++            gsPacked[9] = gsr.dispfb2;
++            gsPacked[10] = gsr.display2;
++            gsPacked[11] = gsr.extbuf;
++            gsPacked[12] = gsr.extdata;
++            gsPacked[13] = gsr.extwrite;
++            gsPacked[14] = gsr.bgcolor;
++            gsPacked[15] = gsr.csr.load(std::memory_order_acquire);
++            gsPacked[16] = gsr.vsyncTick.load(std::memory_order_acquire);
++            gsPacked[17] = gsr.imr;
++            gsPacked[18] = gsr.busdir;
++            gsPacked[19] = gsr.siglblid;
++
++            const EeKernelSnapshot snap = sched.snapshot();
++            std::vector<uint8_t> eek;
++            appendU64(eek, snap.sequence);
++            appendU64(eek, snap.eeCycle);
++            appendU64(eek, snap.sliceEndCycle);
++            appendU64(eek, snap.nextEventCycle);
++            appendU32(eek, static_cast<uint32_t>(snap.runningThreadId));
++            appendU32(eek, static_cast<uint32_t>(snap.threads.size()));
++            for (const auto &th : snap.threads)
++            {
++                appendU32(eek, static_cast<uint32_t>(th.id));
++                appendU32(eek, th.pc);
++                appendU32(eek, th.ra);
++                appendU32(eek, th.sp);
++                appendU32(eek, th.contextGp);
++                appendU32(eek, th.entry);
++                appendU32(eek, th.stack);
++                appendU32(eek, th.stackSize);
++                appendU32(eek, th.gp);
++                appendU32(eek, static_cast<uint32_t>(th.initialPriority));
++                appendU32(eek, static_cast<uint32_t>(th.currentPriority));
++                appendU32(eek, static_cast<uint32_t>(th.status));
++                appendU32(eek, static_cast<uint32_t>(th.waitReason));
++                appendU32(eek, static_cast<uint32_t>(th.waitId));
++                appendU32(eek, static_cast<uint32_t>(th.suspendCount));
++                appendU32(eek, th.wakeupCount);
++                appendU32(eek, th.invocationDepth);
++            }
++            appendU32(eek, static_cast<uint32_t>(snap.semaphores.size()));
++            for (const auto &s : snap.semaphores)
++            {
++                appendU32(eek, static_cast<uint32_t>(s.id));
++                appendU32(eek, static_cast<uint32_t>(s.count));
++                appendU32(eek, static_cast<uint32_t>(s.maxCount));
++                appendU32(eek, s.waiters);
++            }
++            appendU32(eek, static_cast<uint32_t>(snap.eventFlags.size()));
++            for (const auto &e : snap.eventFlags)
++            {
++                appendU32(eek, static_cast<uint32_t>(e.id));
++                appendU32(eek, e.bits);
++                appendU32(eek, e.initBits);
++                appendU32(eek, e.attr);
++                appendU32(eek, e.waiters);
++            }
++
++            std::vector<uint8_t> eexx;
++            if (packEe)
++                packEe(eexx);
++            uint32_t eexxLiveInv = 0;
++            if (eexx.size() >= 20)
++                std::memcpy(&eexxLiveInv, eexx.data() + 16, 4);
++            if (eexxLiveInv != 0)
++            {
++                std::fprintf(stderr, "[savestate] dump deferred: liveInv=%u at vsync=%llu (retry next vsync)\n",
++                             eexxLiveInv, static_cast<unsigned long long>(vsyncTick));
++                g_dumped.store(false, std::memory_order_release);
++                // parseTrigger already consumed g_userRequest; re-arm so F8 actually retries.
++                // (env DUMP=t=N stays armed on its own; F8 would otherwise be lost.)
++                g_userRequest.store(true, std::memory_order_release);
++                return;
++            }
++
++            const VU1State &v0 = rt.vu0().state();
++            const VU1State &v1 = rt.vu1().state();
++            std::vector<uint8_t> vifx = packVifx(mem);
++            std::fprintf(stderr, "[savestate] v1st pc=%x top=%x itop=%x cycles=%llu ebit=%d\n",
++                         v1.pc, v1.top, v1.itop, (unsigned long long)v1.cycles, v1.ebit ? 1 : 0);
++
++            std::vector<uint8_t> vram, spu2, iopk, cdvd, iophw, spuv, gsst;
++            {
++                std::lock_guard<std::mutex> lock(g_auxMu);
++                vram.swap(g_vram);
++                spu2.swap(g_spu2);
++                iopk.swap(g_iopk);
++                cdvd.swap(g_cdvd);
++                iophw.swap(g_iophw);
++                spuv.swap(g_spuv);
++                gsst.swap(g_gsst);
++            }
++
++            std::string path = outputPath(vsyncTick);
++            {
++                struct stat st{};
++                if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode))
++                {
++                    // Directory/tick naming: don't overwrite an older save when the
++                    // vsync tick was restored by a load. A user-chosen single file
++                    // slot (PATH is a file) is meant to be overwritten — skip bumping
++                    // when PATH is that exact file.
++                    const char *pe = std::getenv("PS2X_SAVESTATE_PATH");
++                    const bool singleSlot = pe && pe[0] && path == pe;
++                    if (!singleSlot)
++                    {
++                        const auto dot = path.rfind('.');
++                        const std::string stem = (dot == std::string::npos) ? path : path.substr(0, dot);
++                        const std::string ext = (dot == std::string::npos) ? std::string() : path.substr(dot);
++                        for (int n = 2; n < 1000; ++n)
++                        {
++                            const std::string cand = stem + "_" + std::to_string(n) + ext;
++                            if (stat(cand.c_str(), &st) != 0)
++                            {
++                                path = cand;
++                                break;
++                            }
++                        }
++                    }
++                }
++            }
++            if (badPath(path))
++            {
++                std::fprintf(stderr, "[savestate] refused path (memory-card area): %s\n", path.c_str());
++                return;
++            }
++
++            std::string meta;
++            meta += "version=1\n";
++            meta += "vsyncTick=" + std::to_string(vsyncTick) + "\n";
++            meta += "eeCycle=" + std::to_string(snap.eeCycle) + "\n";
++            meta += "runningThread=" + std::to_string(snap.runningThreadId) + "\n";
++            meta += "eeThreads=" + std::to_string(snap.threads.size()) + "\n";
++            meta += "ioRegs=" + std::to_string(mem.m_ioRegisters.size()) + "\n";
++            meta += "vramBytes=" + std::to_string(vram.size()) + "\n";
++            meta += "spu2Bytes=" + std::to_string(spu2.size()) + "\n";
++            meta += "iopRamBytes=" + std::to_string(iopRam.size()) + "\n";
++            meta += "iopKernelBytes=" + std::to_string(iopk.size()) + "\n";
++            meta += "cdvdBytes=" + std::to_string(cdvd.size()) + "\n";
++            meta += "eexxBytes=" + std::to_string(eexx.size()) + "\n";
++            meta += "iopHwBytes=" + std::to_string(iophw.size()) + "\n";
++            meta += "spuvBytes=" + std::to_string(spuv.size()) + "\n";
++            meta += "gsstBytes=" + std::to_string(gsst.size()) + "\n";
++            meta += "vifxBytes=" + std::to_string(vifx.size()) + "\n";
++            meta += "fileVersion=2\n";
++            meta += "asyncOn=" + std::string(ps2x_vu1async::asyncOn() ? "1" : "0") + "\n";
++
++            FILE *f = std::fopen(path.c_str(), "wb");
++            if (!f)
++            {
++                g_dumped.store(false, std::memory_order_release);
++                std::fprintf(stderr, "[savestate] failed to open %s\n", path.c_str());
++                return;
++            }
++
++            uint32_t sectionCount = 0;
++            auto count = [&](const void *p, size_t n) { if (p && n) ++sectionCount; };
++            count(meta.data(), meta.size());
++            if (ram) ++sectionCount;
++            if (spr) ++sectionCount;
++            if (vu0c) ++sectionCount;
++            if (vu0d) ++sectionCount;
++            count(&v0, sizeof(v0));
++            if (vu1c) ++sectionCount;
++            if (vu1d) ++sectionCount;
++            count(&v1, sizeof(v1));
++            count(ioBlob.data(), ioBlob.size());
++            count(gsPacked, sizeof(gsPacked));
++            count(vram.data(), vram.size());
++            count(spu2.data(), spu2.size());
++            count(iopRam.data(), iopRam.size());
++            count(eek.data(), eek.size());
++            count(iopk.data(), iopk.size());
++            count(cdvd.data(), cdvd.size());
++            count(eexx.data(), eexx.size());
++            count(iophw.data(), iophw.size());
++            count(spuv.data(), spuv.size());
++            count(gsst.data(), gsst.size());
++            count(vifx.data(), vifx.size());
++
++            bool ok = writeU32(f, kMagic) && writeU32(f, kVersion) && writeU32(f, 0) && writeU32(f, sectionCount);
++            auto put = [&](const char *tag, const void *p, size_t n) {
++                if (!ok || !p || !n)
++                    return;
++                ok = writeSection(f, fourcc(tag), p, n);
++            };
++            put("META", meta.data(), meta.size());
++            if (ram)
++                put("EERM", ram, PS2_RAM_SIZE);
++            if (spr)
++                put("SPR ", spr, PS2_SCRATCHPAD_SIZE);
++            if (vu0c)
++                put("V0CM", vu0c, PS2_VU0_CODE_SIZE);
++            if (vu0d)
++                put("V0DM", vu0d, PS2_VU0_DATA_SIZE);
++            put("V0ST", &v0, sizeof(v0));
++            if (vu1c)
++                put("V1CM", vu1c, PS2_VU1_CODE_SIZE);
++            if (vu1d)
++                put("V1DM", vu1d, PS2_VU1_DATA_SIZE);
++            put("V1ST", &v1, sizeof(v1));
++            put("IO32", ioBlob.data(), ioBlob.size());
++            put("GSRG", gsPacked, sizeof(gsPacked));
++            put("VRAM", vram.data(), vram.size());
++            put("SPU2", spu2.data(), spu2.size());
++            put("IOPR", iopRam.data(), iopRam.size());
++            put("EEKS", eek.data(), eek.size());
++            put("IOPK", iopk.data(), iopk.size());
++            put("CDVD", cdvd.data(), cdvd.size());
++            put("EEXX", eexx.data(), eexx.size());
++            put("IOPX", iophw.data(), iophw.size());
++            put("SPUV", spuv.data(), spuv.size());
++            put("GSST", gsst.data(), gsst.size());
++            put("VIFX", vifx.data(), vifx.size());
++            std::fclose(f);
++
++            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count();
++            if (!ok)
++            {
++                g_dumped.store(false, std::memory_order_release);
++                std::fprintf(stderr, "[savestate] write failed %s (%.1f ms)\n", path.c_str(), ms);
++                return;
++            }
++            struct stat st{};
++            const long sz = (stat(path.c_str(), &st) == 0) ? static_cast<long>(st.st_size) : -1;
++            {
++                std::lock_guard<std::mutex> lock(g_pathMu);
++                g_lastDumpPath = path;
++            }
++            std::fprintf(stderr, "[savestate] saved %s\n", path.c_str());
++            std::fprintf(stderr,
++                         "[savestate] dumped %s size=%ld vsync=%llu eeThreads=%zu ioRegs=%zu vram=%zu spu2=%zu iopk=%zu cdvd=%zu eexx=%zu (%.1f ms)\n",
++                         path.c_str(), sz, static_cast<unsigned long long>(vsyncTick),
++                         snap.threads.size(), mem.m_ioRegisters.size(), vram.size(), spu2.size(),
++                         iopk.size(), cdvd.size(), eexx.size(), ms);
++            const std::string txt = path + ".txt";
++            if (FILE *tf = std::fopen(txt.c_str(), "w"))
++            {
++                std::fprintf(tf, "%s", meta.c_str());
++                std::fprintf(tf, "path=%s\nsize=%ld\nelapsedMs=%.1f\n", path.c_str(), sz, ms);
++                std::fclose(tf);
++            }
++        }
++        catch (const std::exception &ex)
++        {
++            g_auxWanted.store(false, std::memory_order_release);
++            g_dumped.store(false, std::memory_order_release);
++            std::fprintf(stderr, "[savestate] dump aborted: %s\n", ex.what());
++        }
++        catch (...)
++        {
++            g_auxWanted.store(false, std::memory_order_release);
++            g_dumped.store(false, std::memory_order_release);
++            std::fprintf(stderr, "[savestate] dump aborted (unknown)\n");
++        }
++    }
++
++    extern "C" void ps2x_ss_store_spu2(const uint16_t *hw, size_t count)
++    {
++        if (hw && count)
++            storeSpu2(hw, count);
++    }
++    extern "C" void ps2x_ss_store_bytes(int kind, const uint8_t *p, size_t n)
++    {
++        if (!p || !n)
++            return;
++        if (kind == 1)
++            storeIopKernel(p, n);
++        else if (kind == 2)
++            storeCdvd(p, n);
++    }
++    extern "C" void ps2x_ss_store_iophw(const uint8_t *p, size_t n)
++    {
++        if (p && n)
++            storeIopHw(p, n);
++    }
++    extern "C" void ps2x_ss_store_spuv(const uint8_t *p, size_t n)
++    {
++        if (p && n)
++            storeSpuVoices(p, n);
++    }
++
++    extern "C" void ps2x_ss_pull_spu2(void) __attribute__((weak));
++    extern "C" void ps2x_ss_pull_iopk(void) __attribute__((weak));
++    extern "C" void ps2x_ss_pull_cdvd(void) __attribute__((weak));
++
++    void pullSpu2()
++    {
++        if (ps2x_ss_pull_spu2)
++            ps2x_ss_pull_spu2();
++    }
++    void pullIopKernel()
++    {
++        if (ps2x_ss_pull_iopk)
++            ps2x_ss_pull_iopk();
++    }
++    void pullCdvd()
++    {
++        if (ps2x_ss_pull_cdvd)
++            ps2x_ss_pull_cdvd();
++    }
++    extern "C" void ps2x_ss_pull_iophw(void) __attribute__((weak));
++    extern "C" void ps2x_ss_pull_spuv(void) __attribute__((weak));
++    extern "C" void ps2x_ss_apply_iophw(const uint8_t *p, size_t n) __attribute__((weak));
++    extern "C" void ps2x_ss_apply_spuv(const uint8_t *p, size_t n) __attribute__((weak));
++    void pullIopHw()
++    {
++        if (ps2x_ss_pull_iophw)
++            ps2x_ss_pull_iophw();
++    }
++    void pullSpuVoices()
++    {
++        if (ps2x_ss_pull_spuv)
++            ps2x_ss_pull_spuv();
++    }
++    void applyIopHw(const uint8_t *p, size_t n)
++    {
++        if (ps2x_ss_apply_iophw)
++            ps2x_ss_apply_iophw(p, n);
++    }
++    void applySpuVoices(const uint8_t *p, size_t n)
++    {
++        if (ps2x_ss_apply_spuv)
++            ps2x_ss_apply_spuv(p, n);
++    }
++    extern "C" void ps2x_ss_pull_gsst(void) __attribute__((weak));
++    extern "C" void ps2x_ss_apply_gsst(const uint8_t *p, size_t n) __attribute__((weak));
++    void pullGsState()
++    {
++        if (ps2x_ss_pull_gsst)
++            ps2x_ss_pull_gsst();
++    }
++    void applyGsState(const uint8_t *p, size_t n)
++    {
++        if (ps2x_ss_apply_gsst)
++            ps2x_ss_apply_gsst(p, n);
++    }
++
++    extern "C" void ps2x_ss_apply_spu2(const uint16_t *hw, size_t count) __attribute__((weak));
++    extern "C" void ps2x_ss_apply_iopk(const uint8_t *p, size_t n) __attribute__((weak));
++    extern "C" void ps2x_ss_apply_cdvd(const uint8_t *p, size_t n) __attribute__((weak));
++    extern "C" void ps2x_ss_apply_vram(const uint8_t *p, size_t n) __attribute__((weak));
++    extern "C" void ps2x_ss_invalidate_gs(void) __attribute__((weak));
++
++    void applySpu2(const uint16_t *hw, size_t count)
++    {
++        if (ps2x_ss_apply_spu2)
++            ps2x_ss_apply_spu2(hw, count);
++    }
++    void applyIopKernel(const uint8_t *p, size_t n)
++    {
++        if (ps2x_ss_apply_iopk)
++            ps2x_ss_apply_iopk(p, n);
++    }
++    void applyCdvd(const uint8_t *p, size_t n)
++    {
++        if (ps2x_ss_apply_cdvd)
++            ps2x_ss_apply_cdvd(p, n);
++    }
++    void applyVram(const uint8_t *p, size_t n)
++    {
++        if (ps2x_ss_apply_vram)
++            ps2x_ss_apply_vram(p, n);
++    }
++    void invalidateGsCaches()
++    {
++        if (ps2x_ss_invalidate_gs)
++            ps2x_ss_invalidate_gs();
++    }
++
++    static std::string resolveLoadPath()
++    {
++        std::string lastDump;
++        {
++            std::lock_guard<std::mutex> lock(g_pathMu);
++            // Explicit requestLoad(path) wins; else the last F8/env dump (so mid-run
++            // F9 reloads what was just saved); else PS2X_SAVESTATE_LOAD; else the
++            // newest valid .bkss in the save location (works after a relaunch).
++            if (!g_loadPath.empty())
++                return g_loadPath;
++            lastDump = g_lastDumpPath;
++        }
++        if (!lastDump.empty())
++            return lastDump;
++        if (const char *e = std::getenv("PS2X_SAVESTATE_LOAD"); e && e[0])
++            return std::string(e);
++        return findNewestValidBkss();
++    }
++
++    void maybeLoadAtVsync(PS2Runtime &rt, EeScheduler &sched, uint64_t vsyncTick,
++                          const std::function<bool(const uint8_t *, size_t)> &unpackEe)
++    {
++        (void)sched;
++        if (g_loaded.load(std::memory_order_acquire) || g_loadFailed.load(std::memory_order_acquire))
++            return;
++        bool want = g_loadRequest.exchange(false, std::memory_order_acq_rel);
++        if (const char *e = std::getenv("PS2X_SAVESTATE_LOAD"); e && e[0])
++            want = true;
++        if (!want)
++            return;
++        if (!hostPresented())
++        {
++            if (!g_loadWaitLogged.exchange(true, std::memory_order_acq_rel))
++                std::fprintf(stderr, "[savestate] load waiting for first host present (vsync=%llu)\n",
++                             static_cast<unsigned long long>(vsyncTick));
++            g_loadRequest.store(true, std::memory_order_release);
++            return;
++        }
++        const std::string path = resolveLoadPath();
++        if (path.empty() || badPath(path))
++        {
++            // Do not re-arm: there is nothing valid to load. A later F9 is a
++            // fresh request (after the user saves, or after they set LOAD).
++            const std::string loc = saveLocation();
++            std::fprintf(stderr, "[savestate] load refused (no valid .bkss in %s)\n",
++                         loc.empty() ? "(empty)" : loc.c_str());
++            return;
++        }
++
++        const auto tStart = std::chrono::steady_clock::now();
++        FILE *f = std::fopen(path.c_str(), "rb");
++        if (!f)
++        {
++            std::fprintf(stderr, "[savestate] load open failed %s\n", path.c_str());
++            return;
++        }
++        std::fseek(f, 0, SEEK_END);
++        const long sz = std::ftell(f);
++        std::fseek(f, 0, SEEK_SET);
++        if (sz < 16)
++        {
++            std::fclose(f);
++            std::fprintf(stderr, "[savestate] load too small %s\n", path.c_str());
++            return;
++        }
++        std::vector<uint8_t> file(static_cast<size_t>(sz));
++        if (std::fread(file.data(), 1, file.size(), f) != file.size())
++        {
++            std::fclose(f);
++            std::fprintf(stderr, "[savestate] load read failed %s\n", path.c_str());
++            return;
++        }
++        std::fclose(f);
++
++        uint32_t magic = 0, ver = 0, reserved = 0, nsec = 0;
++        std::memcpy(&magic, file.data(), 4);
++        std::memcpy(&ver, file.data() + 4, 4);
++        std::memcpy(&reserved, file.data() + 8, 4);
++        std::memcpy(&nsec, file.data() + 12, 4);
++        if (magic != kMagic)
++        {
++            std::fprintf(stderr, "[savestate] load bad magic %s\n", path.c_str());
++            return;
++        }
++        if (ver < 2)
++        {
++            std::fprintf(stderr, "[savestate] load needs file version >= 2 (got %u, dump with this binary first): %s\n",
++                         ver, path.c_str());
++            return;
++        }
++
++        std::unordered_map<uint32_t, std::vector<uint8_t>> secs;
++        size_t off = 16;
++        auto four = [](const char *s) -> uint32_t {
++            return static_cast<uint32_t>(static_cast<unsigned char>(s[0])) |
++                   (static_cast<uint32_t>(static_cast<unsigned char>(s[1])) << 8) |
++                   (static_cast<uint32_t>(static_cast<unsigned char>(s[2])) << 16) |
++                   (static_cast<uint32_t>(static_cast<unsigned char>(s[3])) << 24);
++        };
++        for (uint32_t i = 0; i < nsec; ++i)
++        {
++            if (off + 12 > file.size())
++            {
++                std::fprintf(stderr, "[savestate] load truncated %s\n", path.c_str());
++                return;
++            }
++            uint32_t tag = 0, size = 0, crc = 0;
++            std::memcpy(&tag, file.data() + off, 4);
++            std::memcpy(&size, file.data() + off + 4, 4);
++            std::memcpy(&crc, file.data() + off + 8, 4);
++            off += 12;
++            if (off + size > file.size())
++            {
++                std::fprintf(stderr, "[savestate] load truncated payload %s\n", path.c_str());
++                return;
++            }
++            if (crc32(file.data() + off, size) != crc)
++            {
++                std::fprintf(stderr, "[savestate] load crc mismatch tag=0x%x %s\n", tag, path.c_str());
++                return;
++            }
++            secs[tag].assign(file.data() + off, file.data() + off + size);
++            off += size;
++        }
++
++        if (!secs.count(four("EEXX")) || secs[four("EEXX")].empty())
++        {
++            std::fprintf(stderr, "[savestate] load missing EEXX (not load-complete): %s\n", path.c_str());
++            return;
++        }
++        {
++            const auto &eexxPeek = secs[four("EEXX")];
++            uint32_t layout = 0, ctxSize = 0, flushed = 0, liveClosures = 0, liveInv = 0;
++            if (eexxPeek.size() >= 20)
++            {
++                std::memcpy(&layout, eexxPeek.data(), 4);
++                std::memcpy(&ctxSize, eexxPeek.data() + 4, 4);
++                std::memcpy(&flushed, eexxPeek.data() + 8, 4);
++                std::memcpy(&liveClosures, eexxPeek.data() + 12, 4);
++                std::memcpy(&liveInv, eexxPeek.data() + 16, 4);
++            }
++            if (layout != 1u || eexxPeek.size() < 20 || liveInv != 0)
++            {
++                std::fprintf(stderr, "[savestate] load refused (no apply): layout=%u liveInv=%u eexx=%zu %s\n",
++                             layout, liveInv, eexxPeek.size(), path.c_str());
++                g_loadFailed.store(true, std::memory_order_release);
++                return;
++            }
++            (void)flushed;
++            (void)liveClosures;
++            (void)ctxSize;
++        }
++
++        try
++        {
++            ps2x_vu1async::drain(rt.memory(), "savestate-load");
++            PS2Memory &mem = rt.memory();
++
++            auto get = [&](const char *tag) -> const std::vector<uint8_t> * {
++                auto it = secs.find(four(tag));
++                return it == secs.end() ? nullptr : &it->second;
++            };
++
++            if (const auto *s = get("EERM"))
++                if (mem.getRDRAM() && s->size() == PS2_RAM_SIZE)
++                    std::memcpy(mem.getRDRAM(), s->data(), PS2_RAM_SIZE);
++            if (const auto *s = get("SPR "))
++                if (mem.getScratchpad() && s->size() == PS2_SCRATCHPAD_SIZE)
++                    std::memcpy(mem.getScratchpad(), s->data(), PS2_SCRATCHPAD_SIZE);
++            if (const auto *s = get("V0CM"))
++                if (mem.getVU0Code() && s->size() == PS2_VU0_CODE_SIZE)
++                    std::memcpy(mem.getVU0Code(), s->data(), PS2_VU0_CODE_SIZE);
++            if (const auto *s = get("V0DM"))
++                if (mem.getVU0Data() && s->size() == PS2_VU0_DATA_SIZE)
++                    std::memcpy(mem.getVU0Data(), s->data(), PS2_VU0_DATA_SIZE);
++            if (const auto *s = get("V1CM"))
++                if (mem.getVU1Code() && s->size() == PS2_VU1_CODE_SIZE)
++                    std::memcpy(mem.getVU1Code(), s->data(), PS2_VU1_CODE_SIZE);
++            if (const auto *s = get("V1DM"))
++                if (mem.getVU1Data() && s->size() == PS2_VU1_DATA_SIZE)
++                    std::memcpy(mem.getVU1Data(), s->data(), PS2_VU1_DATA_SIZE);
++            if (const auto *s = get("V0ST"))
++                if (s->size() == sizeof(VU1State))
++                    std::memcpy(&rt.vu0().state(), s->data(), sizeof(VU1State));
++            if (const auto *s = get("V1ST"))
++                if (s->size() == sizeof(VU1State))
++                    std::memcpy(&rt.vu1().state(), s->data(), sizeof(VU1State));
++
++            if (const auto *s = get("IO32"))
++            {
++                if (s->size() >= 4)
++                {
++                    uint32_t n = 0;
++                    std::memcpy(&n, s->data(), 4);
++                    mem.m_ioRegisters.clear();
++                    size_t o = 4;
++                    for (uint32_t i = 0; i < n && o + 8 <= s->size(); ++i, o += 8)
++                    {
++                        uint32_t addr = 0, val = 0;
++                        std::memcpy(&addr, s->data() + o, 4);
++                        std::memcpy(&val, s->data() + o + 4, 4);
++                        mem.m_ioRegisters[addr] = val;
++                    }
++                }
++            }
++            if (const auto *s = get("VIFX"))
++                applyVifx(mem, s->data(), s->size());
++            else
++                logVif1("vifx missing, leaving boot/title regs", mem.vif1_regs, mem.m_path3Masked);
++            std::fprintf(stderr, "[savestate] v1st after memcpy pc=%x top=%x itop=%x ebit=%d\n",
++                         rt.vu1().state().pc, rt.vu1().state().top, rt.vu1().state().itop,
++                         rt.vu1().state().ebit ? 1 : 0);
++
++            if (const auto *s = get("GSRG"))
++            {
++                if (s->size() >= sizeof(uint64_t) * 20)
++                {
++                    uint64_t gsPacked[20]{};
++                    std::memcpy(gsPacked, s->data(), sizeof(gsPacked));
++                    GSRegisters &gsr = mem.gs();
++                    gsr.pmode = gsPacked[0];
++                    gsr.smode1 = gsPacked[1];
++                    gsr.smode2 = gsPacked[2];
++                    gsr.srfsh = gsPacked[3];
++                    gsr.synch1 = gsPacked[4];
++                    gsr.synch2 = gsPacked[5];
++                    gsr.syncv = gsPacked[6];
++                    gsr.dispfb1 = gsPacked[7];
++                    gsr.display1 = gsPacked[8];
++                    gsr.dispfb2 = gsPacked[9];
++                    gsr.display2 = gsPacked[10];
++                    gsr.extbuf = gsPacked[11];
++                    gsr.extdata = gsPacked[12];
++                    gsr.extwrite = gsPacked[13];
++                    gsr.bgcolor = gsPacked[14];
++                    gsr.csr.store(gsPacked[15], std::memory_order_release);
++                    gsr.vsyncTick.store(gsPacked[16], std::memory_order_release);
++                    gsr.imr = gsPacked[17];
++                    gsr.busdir = gsPacked[18];
++                    gsr.siglblid = gsPacked[19];
++                }
++            }
++
++            invalidateGsCaches();
++            if (const auto *s = get("VRAM"))
++                applyVram(s->data(), s->size());
++            if (const auto *s = get("GSST"))
++                applyGsState(s->data(), s->size());
++
++            if (const auto *s = get("SPU2"))
++            {
++                if ((s->size() % 2) == 0)
++                    applySpu2(reinterpret_cast<const uint16_t *>(s->data()), s->size() / 2);
++            }
++            if (const auto *s = get("IOPR"))
++            {
++                if (!s->empty())
++                    (void)rt.writeIopMemory(0, s->data(), s->size());
++            }
++            if (const auto *s = get("IOPK"))
++                applyIopKernel(s->data(), s->size());
++            if (const auto *s = get("IOPX"))
++                applyIopHw(s->data(), s->size());
++            if (const auto *s = get("SPUV"))
++                applySpuVoices(s->data(), s->size());
++            if (const auto *s = get("CDVD"))
++                applyCdvd(s->data(), s->size());
++
++            const auto &eexx = secs[four("EEXX")];
++            bool eeOk = unpackEe && unpackEe(eexx.data(), eexx.size());
++            if (!eeOk)
++            {
++                std::fprintf(stderr, "[savestate] EE unpack failed %s\n", path.c_str());
++                return;
++            }
++
++            g_loaded.store(true, std::memory_order_release);
++            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count();
++            std::fprintf(stderr, "[savestate] loaded %s\n", path.c_str());
++            std::fprintf(stderr, "[savestate] loaded %s size=%ld at vsync=%llu (%.1f ms)\n",
++                         path.c_str(), sz, static_cast<unsigned long long>(vsyncTick), ms);
++        }
++        catch (const std::exception &ex)
++        {
++            std::fprintf(stderr, "[savestate] load aborted: %s\n", ex.what());
++        }
++        catch (...)
++        {
++            std::fprintf(stderr, "[savestate] load aborted (unknown)\n");
++        }
++    }
++
++} // namespace ps2x_savestate
+diff --git a/ps2xRuntime/src/lib/ps2_savestate_ee.inl b/ps2xRuntime/src/lib/ps2_savestate_ee.inl
+new file mode 100644
+index 0000000000000000000000000000000000000000..4857abbc111ab3a93e5290dac347995cd283920c
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_savestate_ee.inl
+@@ -0,0 +1,497 @@
++// Included inside EeScheduler::processEvent(VBlankStart) after completeVSync.
++{
++    auto appendU32 = [](std::vector<uint8_t> &b, uint32_t v) {
++        const auto *p = reinterpret_cast<const uint8_t *>(&v);
++        b.insert(b.end(), p, p + 4);
++    };
++    auto appendU64 = [](std::vector<uint8_t> &b, uint64_t v) {
++        const auto *p = reinterpret_cast<const uint8_t *>(&v);
++        b.insert(b.end(), p, p + 8);
++    };
++    auto appendI32 = [&](std::vector<uint8_t> &b, int32_t v) { appendU32(b, static_cast<uint32_t>(v)); };
++    auto appendBytes = [](std::vector<uint8_t> &b, const void *p, size_t n) {
++        const auto *c = static_cast<const uint8_t *>(p);
++        b.insert(b.end(), c, c + n);
++    };
++    auto packWait = [&](std::vector<uint8_t> &b, const EeWaitState &w) {
++        appendU32(b, static_cast<uint32_t>(w.reason));
++        appendU32(b, w.completion ? 1u : 0u);
++        uint64_t a = 0, c = 0, d = 0, e = 0;
++        switch (w.reason)
++        {
++        case EeWaitReason::Semaphore:
++            if (const auto *wp = std::get_if<EeSemaphoreWait>(&w.payload))
++                a = static_cast<uint64_t>(wp->id);
++            break;
++        case EeWaitReason::EventFlag:
++            if (const auto *wp = std::get_if<EeEventFlagWait>(&w.payload))
++            {
++                a = static_cast<uint64_t>(wp->id);
++                c = wp->bits;
++                d = wp->mode;
++                e = wp->resultAddress;
++            }
++            break;
++        case EeWaitReason::VSync:
++            if (const auto *wp = std::get_if<EeVSyncWait>(&w.payload))
++            {
++                a = wp->afterTick;
++                c = static_cast<uint64_t>(static_cast<int64_t>(wp->fixedResult));
++            }
++            break;
++        case EeWaitReason::External:
++        case EeWaitReason::Mpeg:
++            if (const auto *wp = std::get_if<EeExternalWait>(&w.payload))
++            {
++                a = wp->type;
++                c = wp->token;
++            }
++            break;
++        default:
++            break;
++        }
++        appendU64(b, a);
++        appendU64(b, c);
++        appendU64(b, d);
++        appendU64(b, e);
++    };
++    auto packHandler = [&](std::vector<uint8_t> &b, const EeIrqHandler &h) {
++        appendI32(b, h.id);
++        appendU32(b, h.cause);
++        appendU32(b, h.handler);
++        appendU32(b, h.argument);
++        appendU32(b, h.gp);
++        appendU32(b, h.sp);
++        appendU32(b, h.enabled ? 1u : 0u);
++        appendI32(b, h.order);
++    };
++
++    auto packEe = [&](std::vector<uint8_t> &b) {
++        uint32_t flushed = 0, liveClosures = 0, liveInv = 0;
++        for (auto &[id, th] : m_threads)
++        {
++            if (th.resumeCompletion)
++            {
++                auto completion = std::move(th.resumeCompletion);
++                th.resumeCompletion = {};
++                try
++                {
++                    completion(th.activeContext());
++                    ++flushed;
++                }
++                catch (const EeDispatcherTransfer &)
++                {
++                    ++flushed;
++                }
++            }
++            if (th.wait.completion)
++                ++liveClosures;
++            if (!th.invocations.empty())
++                liveInv += static_cast<uint32_t>(th.invocations.size());
++        }
++        liveInv += static_cast<uint32_t>(m_pendingInvocations.size());
++
++        appendU32(b, 1u);
++        appendU32(b, static_cast<uint32_t>(sizeof(R5900Context)));
++        appendU32(b, flushed);
++        appendU32(b, liveClosures);
++        appendU32(b, liveInv);
++        appendU64(b, m_eeCycle);
++        appendU64(b, m_sliceEndCycle);
++        appendU64(b, m_vsyncTick);
++        appendU64(b, m_eventSequence);
++        appendU64(b, m_invocationSequence);
++        appendI32(b, m_currentThreadId);
++        appendI32(b, m_nextThreadId);
++        appendI32(b, m_nextInvocationThreadId);
++        appendI32(b, m_nextSemaphoreId);
++        appendI32(b, m_nextEventFlagId);
++        appendI32(b, m_nextAlarmId);
++        appendI32(b, m_nextIntcHandlerId);
++        appendI32(b, m_nextDmacHandlerId);
++        appendI32(b, m_intcHeadOrder);
++        appendI32(b, m_intcTailOrder);
++        appendI32(b, m_dmacHeadOrder);
++        appendI32(b, m_dmacTailOrder);
++        appendU32(b, m_enabledIntcMask);
++        appendU32(b, m_enabledDmacMask);
++        appendU32(b, m_vsyncFlagAddress);
++        appendU32(b, m_vsyncTickAddress);
++        appendU32(b, m_gsVSyncCallback);
++        appendU32(b, m_gsVSyncCallbackGp);
++        appendU32(b, m_gsVSyncCallbackSp);
++        appendU32(b, m_rescheduleRequested ? 1u : 0u);
++        appendU32(b, m_timeSliceExpired ? 1u : 0u);
++        appendU32(b, m_pendingEeTimerInterrupts);
++        appendU32(b, static_cast<uint32_t>(m_threads.size()));
++        for (const auto &[id, th] : m_threads)
++        {
++            appendI32(b, th.id);
++            appendU32(b, th.entry);
++            appendU32(b, th.stack);
++            appendU32(b, th.stackSize);
++            appendU32(b, th.gp);
++            appendU32(b, th.attr);
++            appendU32(b, th.option);
++            appendU32(b, th.arg);
++            appendI32(b, th.initialPriority);
++            appendI32(b, th.currentPriority);
++            appendU32(b, static_cast<uint32_t>(th.status));
++            appendI32(b, th.suspendCount);
++            appendU32(b, th.wakeupCount);
++            appendU32(b, th.ownsStack ? 1u : 0u);
++            appendU32(b, th.tlsBase);
++            packWait(b, th.wait);
++            appendU32(b, static_cast<uint32_t>(th.invocations.size()));
++            appendU32(b, static_cast<uint32_t>(sizeof(th.context)));
++            appendBytes(b, &th.context, sizeof(th.context));
++        }
++        appendU32(b, static_cast<uint32_t>(m_semaphores.size()));
++        for (const auto &[id, s] : m_semaphores)
++        {
++            appendI32(b, s.id);
++            appendI32(b, s.count);
++            appendI32(b, s.maxCount);
++            appendI32(b, s.initCount);
++            appendU32(b, s.attr);
++            appendU32(b, s.option);
++            appendU32(b, static_cast<uint32_t>(s.waiters.size()));
++            for (int w : s.waiters)
++                appendI32(b, w);
++        }
++        appendU32(b, static_cast<uint32_t>(m_eventFlags.size()));
++        for (const auto &[id, ev] : m_eventFlags)
++        {
++            appendI32(b, ev.id);
++            appendU32(b, ev.attr);
++            appendU32(b, ev.option);
++            appendU32(b, ev.initBits);
++            appendU32(b, ev.bits);
++            appendU32(b, static_cast<uint32_t>(ev.waiters.size()));
++            for (int w : ev.waiters)
++                appendI32(b, w);
++        }
++        appendU32(b, static_cast<uint32_t>(m_alarms.size()));
++        for (const auto &[id, a] : m_alarms)
++        {
++            appendI32(b, a.id);
++            appendU32(b, a.ticks);
++            appendU32(b, a.handler);
++            appendU32(b, a.argument);
++            appendU32(b, a.gp);
++            appendU32(b, a.sp);
++        }
++        appendU32(b, static_cast<uint32_t>(m_intcHandlers.size()));
++        for (const auto &[id, h] : m_intcHandlers)
++            packHandler(b, h);
++        appendU32(b, static_cast<uint32_t>(m_dmacHandlers.size()));
++        for (const auto &[id, h] : m_dmacHandlers)
++            packHandler(b, h);
++        for (int prio = 0; prio < kPriorityCount; ++prio)
++        {
++            appendU32(b, static_cast<uint32_t>(m_readyQueues[static_cast<size_t>(prio)].size()));
++            for (int tid : m_readyQueues[static_cast<size_t>(prio)])
++                appendI32(b, tid);
++        }
++        std::fprintf(stderr,
++                     "[savestate] eexx pack threads=%zu flushed=%u liveClosures=%u liveInv=%u current=%d cycle=%llu\n",
++                     m_threads.size(), flushed, liveClosures, liveInv, m_currentThreadId,
++                     static_cast<unsigned long long>(m_eeCycle));
++    };
++
++    auto ru32 = [](const uint8_t *p, size_t n, size_t &o, uint32_t &v) -> bool {
++        if (o + 4 > n)
++            return false;
++        std::memcpy(&v, p + o, 4);
++        o += 4;
++        return true;
++    };
++    auto ru64 = [](const uint8_t *p, size_t n, size_t &o, uint64_t &v) -> bool {
++        if (o + 8 > n)
++            return false;
++        std::memcpy(&v, p + o, 8);
++        o += 8;
++        return true;
++    };
++    auto ri32 = [&](const uint8_t *p, size_t n, size_t &o, int32_t &v) -> bool {
++        uint32_t u = 0;
++        if (!ru32(p, n, o, u))
++            return false;
++        v = static_cast<int32_t>(u);
++        return true;
++    };
++
++    auto unpackEe = [&](const uint8_t *src, size_t n) -> bool {
++        size_t o = 0;
++        uint32_t layout = 0, ctxSize = 0, flushed = 0, liveClosures = 0, liveInv = 0;
++        if (!ru32(src, n, o, layout) || layout != 1u || !ru32(src, n, o, ctxSize) ||
++            !ru32(src, n, o, flushed) || !ru32(src, n, o, liveClosures) || !ru32(src, n, o, liveInv))
++            return false;
++        if (ctxSize != static_cast<uint32_t>(sizeof(R5900Context)))
++        {
++            std::fprintf(stderr, "[savestate] R5900Context size mismatch have=%u dump=%u\n",
++                         static_cast<unsigned>(sizeof(R5900Context)), ctxSize);
++            return false;
++        }
++        if (liveInv != 0)
++        {
++            std::fprintf(stderr, "[savestate] load refused: %u live invocation(s) (host closures)\n", liveInv);
++            return false;
++        }
++        if (liveClosures != 0)
++            std::fprintf(stderr, "[savestate] warning: %u wait.completion closures dropped (not restorable)\n",
++                         liveClosures);
++        uint64_t eeCycle = 0, sliceEnd = 0, vsTick = 0, evSeq = 0, invSeq = 0;
++        if (!ru64(src, n, o, eeCycle) || !ru64(src, n, o, sliceEnd) || !ru64(src, n, o, vsTick) ||
++            !ru64(src, n, o, evSeq) || !ru64(src, n, o, invSeq))
++            return false;
++        int32_t currentId = 0, nextTid = 0, nextInv = 0, nextSem = 0, nextEv = 0, nextAl = 0;
++        int32_t nextIntc = 0, nextDmac = 0, intcH = 0, intcT = 0, dmacH = 0, dmacT = 0;
++        if (!ri32(src, n, o, currentId) || !ri32(src, n, o, nextTid) || !ri32(src, n, o, nextInv) ||
++            !ri32(src, n, o, nextSem) || !ri32(src, n, o, nextEv) || !ri32(src, n, o, nextAl) ||
++            !ri32(src, n, o, nextIntc) || !ri32(src, n, o, nextDmac) ||
++            !ri32(src, n, o, intcH) || !ri32(src, n, o, intcT) || !ri32(src, n, o, dmacH) || !ri32(src, n, o, dmacT))
++            return false;
++        uint32_t enIntc = 0, enDmac = 0, vsFlag = 0, vsAddr = 0, gsCb = 0, gsGp = 0, gsSp = 0;
++        uint32_t resched = 0, tsexp = 0, pendTmr = 0, nthreads = 0;
++        if (!ru32(src, n, o, enIntc) || !ru32(src, n, o, enDmac) || !ru32(src, n, o, vsFlag) ||
++            !ru32(src, n, o, vsAddr) || !ru32(src, n, o, gsCb) || !ru32(src, n, o, gsGp) || !ru32(src, n, o, gsSp) ||
++            !ru32(src, n, o, resched) || !ru32(src, n, o, tsexp) || !ru32(src, n, o, pendTmr) ||
++            !ru32(src, n, o, nthreads))
++            return false;
++
++        std::unordered_map<int, GuestThread> threads;
++        for (uint32_t i = 0; i < nthreads; ++i)
++        {
++            GuestThread th;
++            int32_t initP = 0, curP = 0, susp = 0;
++            uint32_t statusU = 0, owns = 0, invCount = 0, csz = 0, reasonU = 0, hasComp = 0;
++            uint64_t wa = 0, wc = 0, wd = 0, we = 0;
++            if (!ri32(src, n, o, th.id) || !ru32(src, n, o, th.entry) || !ru32(src, n, o, th.stack) ||
++                !ru32(src, n, o, th.stackSize) || !ru32(src, n, o, th.gp) || !ru32(src, n, o, th.attr) ||
++                !ru32(src, n, o, th.option) || !ru32(src, n, o, th.arg) || !ri32(src, n, o, initP) ||
++                !ri32(src, n, o, curP) || !ru32(src, n, o, statusU) || !ri32(src, n, o, susp) ||
++                !ru32(src, n, o, th.wakeupCount) || !ru32(src, n, o, owns) || !ru32(src, n, o, th.tlsBase) ||
++                !ru32(src, n, o, reasonU) || !ru32(src, n, o, hasComp) ||
++                !ru64(src, n, o, wa) || !ru64(src, n, o, wc) || !ru64(src, n, o, wd) || !ru64(src, n, o, we) ||
++                !ru32(src, n, o, invCount) || !ru32(src, n, o, csz))
++                return false;
++            th.initialPriority = initP;
++            th.currentPriority = curP;
++            th.status = static_cast<EeThreadStatus>(statusU);
++            th.suspendCount = susp;
++            th.ownsStack = owns != 0;
++            th.wait.reason = static_cast<EeWaitReason>(reasonU);
++            th.wait.completion = {};
++            switch (th.wait.reason)
++            {
++            case EeWaitReason::Semaphore:
++                th.wait.payload = EeSemaphoreWait{static_cast<int>(wa)};
++                break;
++            case EeWaitReason::EventFlag:
++                th.wait.payload = EeEventFlagWait{static_cast<int>(wa), static_cast<uint32_t>(wc),
++                                                  static_cast<uint32_t>(wd), static_cast<uint32_t>(we)};
++                break;
++            case EeWaitReason::VSync:
++                th.wait.payload = EeVSyncWait{wa, static_cast<int>(static_cast<int64_t>(wc))};
++                break;
++            case EeWaitReason::External:
++            case EeWaitReason::Mpeg:
++                th.wait.payload = EeExternalWait{static_cast<uint32_t>(wa), wc};
++                break;
++            default:
++                th.wait.payload = std::monostate{};
++                break;
++            }
++            if (invCount != 0)
++            {
++                std::fprintf(stderr, "[savestate] load refused: thread %d invocationDepth=%u\n", th.id, invCount);
++                return false;
++            }
++            if (csz != sizeof(R5900Context) || o + csz > n)
++                return false;
++            std::memcpy(&th.context, src + o, sizeof(R5900Context));
++            o += csz;
++            th.resumeCompletion = {};
++            th.invocations.clear();
++            if (th.context.pc != 0u && !m_runtime.hasFunction(th.context.pc) &&
++                th.status != EeThreadStatus::Dormant)
++            {
++                std::fprintf(stderr, "[savestate] load refused: thread %d pc=0x%x not in lookupFunction\n",
++                             th.id, th.context.pc);
++                return false;
++            }
++            threads[th.id] = std::move(th);
++        }
++
++        std::unordered_map<int, EeSemaphore> sems;
++        uint32_t nsem = 0;
++        if (!ru32(src, n, o, nsem))
++            return false;
++        for (uint32_t i = 0; i < nsem; ++i)
++        {
++            EeSemaphore s;
++            int32_t id = 0, count = 0, maxc = 0, initc = 0;
++            uint32_t nw = 0;
++            if (!ri32(src, n, o, id) || !ri32(src, n, o, count) || !ri32(src, n, o, maxc) ||
++                !ri32(src, n, o, initc) || !ru32(src, n, o, s.attr) || !ru32(src, n, o, s.option) ||
++                !ru32(src, n, o, nw))
++                return false;
++            s.id = id;
++            s.count = count;
++            s.maxCount = maxc;
++            s.initCount = initc;
++            for (uint32_t w = 0; w < nw; ++w)
++            {
++                int32_t tid = 0;
++                if (!ri32(src, n, o, tid))
++                    return false;
++                s.waiters.push_back(tid);
++            }
++            sems[s.id] = std::move(s);
++        }
++
++        std::unordered_map<int, EeEventFlag> evs;
++        uint32_t nev = 0;
++        if (!ru32(src, n, o, nev))
++            return false;
++        for (uint32_t i = 0; i < nev; ++i)
++        {
++            EeEventFlag ev;
++            int32_t id = 0;
++            uint32_t nw = 0;
++            if (!ri32(src, n, o, id) || !ru32(src, n, o, ev.attr) || !ru32(src, n, o, ev.option) ||
++                !ru32(src, n, o, ev.initBits) || !ru32(src, n, o, ev.bits) || !ru32(src, n, o, nw))
++                return false;
++            ev.id = id;
++            for (uint32_t w = 0; w < nw; ++w)
++            {
++                int32_t tid = 0;
++                if (!ri32(src, n, o, tid))
++                    return false;
++                ev.waiters.push_back(tid);
++            }
++            evs[ev.id] = std::move(ev);
++        }
++
++        std::unordered_map<int, EeAlarm> alarms;
++        uint32_t nal = 0;
++        if (!ru32(src, n, o, nal))
++            return false;
++        for (uint32_t i = 0; i < nal; ++i)
++        {
++            EeAlarm a;
++            int32_t id = 0;
++            uint32_t ticks = 0;
++            if (!ri32(src, n, o, id) || !ru32(src, n, o, ticks) ||
++                !ru32(src, n, o, a.handler) || !ru32(src, n, o, a.argument) || !ru32(src, n, o, a.gp) ||
++                !ru32(src, n, o, a.sp))
++                return false;
++            a.id = id;
++            a.ticks = static_cast<uint16_t>(ticks);
++            alarms[a.id] = a;
++        }
++
++        auto unpackH = [&](std::unordered_map<int, EeIrqHandler> &out, uint32_t count) -> bool {
++            for (uint32_t i = 0; i < count; ++i)
++            {
++                EeIrqHandler h;
++                int32_t id = 0, order = 0;
++                uint32_t enabled = 0;
++                if (!ri32(src, n, o, id) || !ru32(src, n, o, h.cause) || !ru32(src, n, o, h.handler) ||
++                    !ru32(src, n, o, h.argument) || !ru32(src, n, o, h.gp) || !ru32(src, n, o, h.sp) ||
++                    !ru32(src, n, o, enabled) || !ri32(src, n, o, order))
++                    return false;
++                h.id = id;
++                h.enabled = enabled != 0;
++                h.order = order;
++                out[h.id] = h;
++            }
++            return true;
++        };
++        uint32_t nintc = 0, ndmac = 0;
++        std::unordered_map<int, EeIrqHandler> intc, dmac;
++        if (!ru32(src, n, o, nintc) || !unpackH(intc, nintc) || !ru32(src, n, o, ndmac) || !unpackH(dmac, ndmac))
++            return false;
++
++        std::array<std::deque<int>, kPriorityCount> ready{};
++        for (int prio = 0; prio < kPriorityCount; ++prio)
++        {
++            uint32_t nq = 0;
++            if (!ru32(src, n, o, nq))
++                return false;
++            for (uint32_t i = 0; i < nq; ++i)
++            {
++                int32_t tid = 0;
++                if (!ri32(src, n, o, tid))
++                    return false;
++                ready[static_cast<size_t>(prio)].push_back(tid);
++            }
++        }
++
++        m_threads = std::move(threads);
++        m_semaphores = std::move(sems);
++        m_eventFlags = std::move(evs);
++        m_alarms = std::move(alarms);
++        m_intcHandlers = std::move(intc);
++        m_dmacHandlers = std::move(dmac);
++        m_readyQueues = std::move(ready);
++        m_pendingInvocations.clear();
++        m_eeCycle = eeCycle;
++        m_sliceEndCycle = sliceEnd;
++        m_vsyncTick = vsTick;
++        m_eventSequence = evSeq;
++        m_invocationSequence = invSeq;
++        m_currentThreadId = currentId;
++        m_nextThreadId = nextTid;
++        m_nextInvocationThreadId = nextInv;
++        m_nextSemaphoreId = nextSem;
++        m_nextEventFlagId = nextEv;
++        m_nextAlarmId = nextAl;
++        m_nextIntcHandlerId = nextIntc;
++        m_nextDmacHandlerId = nextDmac;
++        m_intcHeadOrder = intcH;
++        m_intcTailOrder = intcT;
++        m_dmacHeadOrder = dmacH;
++        m_dmacTailOrder = dmacT;
++        m_enabledIntcMask = enIntc;
++        m_enabledDmacMask = enDmac;
++        m_vsyncFlagAddress = vsFlag;
++        m_vsyncTickAddress = vsAddr;
++        m_gsVSyncCallback = gsCb;
++        m_gsVSyncCallbackGp = gsGp;
++        m_gsVSyncCallbackSp = gsSp;
++        m_rescheduleRequested = resched != 0;
++        m_timeSliceExpired = tsexp != 0;
++        m_pendingEeTimerInterrupts = pendTmr;
++        m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
++
++        m_deadlines.clear();
++        const auto now = std::chrono::steady_clock::now();
++        scheduleEvent(m_eeCycle + kVBlankDurationCycles,
++                      now + std::chrono::microseconds(500),
++                      EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
++        scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
++                      now + std::chrono::microseconds(16667),
++                      EeEvent{EeEventType::VBlankStart, 0, 0});
++        for (const auto &[id, alarm] : m_alarms)
++        {
++            if (alarm.handler == 0u || !m_runtime.hasFunction(alarm.handler))
++                continue;
++            const uint64_t tickCount = alarm.ticks == 0u ? 1u : static_cast<uint64_t>(alarm.ticks);
++            scheduleEvent(m_eeCycle + tickCount * kAlarmTickCycles,
++                          now + std::chrono::microseconds(tickCount * kAlarmTickMicroseconds),
++                          EeEvent{EeEventType::Alarm, static_cast<uint32_t>(id), 0});
++        }
++        updateNextDeadline();
++        publishSnapshot();
++        std::fprintf(stderr,
++                     "[savestate] eexx unpack threads=%zu current=%d cycle=%llu vsync=%llu liveClosuresDropped=%u alarms=%zu re-armed\n",
++                     m_threads.size(), m_currentThreadId, static_cast<unsigned long long>(m_eeCycle),
++                     static_cast<unsigned long long>(m_vsyncTick), liveClosures, m_alarms.size());
++        return true;
++    };
++
++    ps2x_savestate::maybeDumpAtVsync(m_runtime, *this, m_vsyncTick, packEe);
++    ps2x_savestate::maybeLoadAtVsync(m_runtime, *this, m_vsyncTick, unpackEe);
++}

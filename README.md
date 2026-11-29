@@ -4,7 +4,7 @@ Native PC port of **Pirates: The Legend of Black Kat** (Westwood Studios / EA, 2
 
 The project is a scaffold. It builds the recompiler, the analyzer, and a `blackkat` host that links `ps2xRuntime` plus a game-override module for this ELF. It does not yet boot the game.
 
-Disc layout and ELF facts are in [docs/disc.md](docs/disc.md). The pinned toolchain and how the Linux build is wired are in [docs/ps2recomp.md](docs/ps2recomp.md).
+Disc layout and ELF facts are in [docs/disc.md](docs/disc.md). The pinned toolchain and how the Linux build is wired are in [docs/ps2recomp.md](docs/ps2recomp.md). Save states (F8/F9, `PS2X_SAVESTATE_PATH`, the default `~/.local/share/blackkat/savestates` directory) are in [docs/savestate.md](docs/savestate.md).
 
 ## You need your own disc
 
