@@ -878,6 +878,1332 @@ index f872edd15678f8899b6dbc60db8f9d95379829ce..7dced41e39276ce27ac8ea2016cf5b9b
              continue;
          }
      }
+diff --git a/ps2xRuntime/src/lib/ps2_vu1_async.h b/ps2xRuntime/src/lib/ps2_vu1_async.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f0c169094b0c43f4322b82b183456aa496cae8d
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_vu1_async.h
+@@ -0,0 +1,72 @@
++#pragma once
++// Asynchronous VIF1/VU1/GIF worker (default on, PS2X_VU1_THREAD=0 disables). Private runtime header: it is only
++// included by runtime .cpp files, never by ps2_runtime.h or generated code.
++#include <cstdint>
++#include <functional>
++
++class PS2Memory;
++
++namespace ps2x_vu1async
++{
++    // Worker on unless PS2X_VU1_THREAD=0 (read once).
++    bool enabled();
++    // True on the worker thread itself.
++    bool onWorkerThread();
++    // EE thread: wait until every queued VIF1/GIF job has run, then publish completions.
++    void drain(PS2Memory &mem, const char *reason);
++    // Any thread except the worker: wait until the worker is idle (no completion publishing).
++    void drainIfOffWorker(const char *reason);
++    // EE thread: publish finished jobs (CHCR.STR clear, D_STAT, DMAC cause). True if any.
++    bool applyCompletions(PS2Memory &mem);
++    // Called (from the worker) after each finished job so the EE scheduler wakes up.
++    void setNotify(std::function<void()> fn);
++
++    // EE-context plumbing for VU1 runs on the worker (set once by PS2Runtime):
++    //  readFbrst():           EE thread, at kick: FBRST (DE1/TE1) of the current guest context.
++    //  applyVpuStopBits(b):   EE thread, at completion: VPU_STAT bits 9/10 (VU1 D/T stop).
++    void setContextHooks(std::function<uint32_t()> readFbrst, std::function<void(uint32_t)> applyVpuStopBits);
++    uint32_t workerFbrst();                     // worker: FBRST snapshot of the running job
++    void workerNoteVpuStopBits(uint32_t bits);  // worker: stop bits after an MSCAL/MSCNT
++
++    // ps2_memory.cpp internals (defined in ps2_vu1_async.inl).
++    void takeTransfers(PS2Memory &mem);
++    bool channelBusy(uint32_t channelBase);
++    // CHCR read of a channel with a job in flight: returns true and the value to report
++    // (STR still set), or drains first when PS2X_VU1_THREAD_DRAIN_ON_POLL=1 and returns false.
++    bool chcrReadWhileBusy(PS2Memory &mem, uint32_t address, uint32_t &value);
++
++    // vk22 EE/VU1 overlap (PS2X_VU1_ASYNC, default on with the worker; 0 = the vk21 behaviour where every
++    // EE sync point drains the worker). The EE sees the GS pipeline the way it would with an infinitely deep
++    // VIF1/GIF FIFO: D1/D2 CHCR polls report idle once the transfer is queued (its data was copied at kick),
++    // VIF1_STAT reads and an unchanged GIF_MODE write no longer drain, and GS CSR reads answer FINISH from a
++    // virtual flag set when a queued PATH3 packet carries a FINISH write. CSR write-one-to-clear bits are
++    // queued in order behind the GS work instead of draining. Anything that reads produced data (VU1 memory,
++    // GS->host transfers, other GS privileged registers, VIF1 FIFO) still drains. The EE may run at most
++    // PS2X_VU1_ASYNC_LAG vsyncs (default 2) ahead of the worker. Host time the EE spends blocked on the
++    // worker is charged as EE cycles at the next scheduler checkpoint (PS2X_VU1_ASYNC_CHARGE=0 disables),
++    // so guest time keeps pace with the host clock instead of falling behind during a drain.
++    bool asyncOn();
++    // EE thread, GS CSR read: true when answered without a drain (rawCsr = raw CSR value to report).
++    bool privCsrRead(PS2Memory &mem, uint64_t &rawCsr);
++    // EE thread, GS CSR write: true when handled without a drain. off = byte offset (0/4) for 32-bit
++    // writes, full = 64-bit write.
++    bool privCsrWrite(PS2Memory &mem, uint32_t off, uint64_t value, bool full);
++    // EE scheduler thread, at VBlankStart: bounds how far the EE runs ahead of the worker.
++    void onVsync(PS2Memory &mem);
++
++    // GS stage (default on with the worker; PS2X_GS_STAGE=0 disables): on the VU1 worker, GIF
++    // arbiter submits/drains (GIF packet parsing + GS backend calls) are queued to a separate
++    // "GSStage" thread in order instead of running inline; the worker waits for the stage at
++    // the end of every job, so DMA completions are still published after their GS work.
++    // Return false when the call must run directly (not on the worker, stage off).
++    bool gsDeferSubmit(PS2Memory &mem, uint32_t pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl);
++    bool gsDeferDrain(PS2Memory &mem);
++}
++
++// Perf counters for [run:tick] (defined in ps2_memory.cpp).
++namespace ps2x_perf
++{
++    // EE writes to GS DISPFB1/DISPFB2 (one per displayed game frame for sceGsSwapDBuff games).
++    void noteDispfbWrite();
++    uint64_t dispfbWrites();
++}
+diff --git a/ps2xRuntime/src/lib/ps2_vu1_async.inl b/ps2xRuntime/src/lib/ps2_vu1_async.inl
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ca7cb3a74688f02cf3ea594d21d1b1f460ad399
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_vu1_async.inl
+@@ -0,0 +1,1242 @@
++// ps2_vu1_async.inl - asynchronous VIF1 + VU1 + GIF worker (default on; PS2X_VU1_THREAD=0 disables).
++// Included at the end of ps2_memory.cpp (needs PS2Memory internals; no header change).
++//
++// When enabled, processPendingTransfers() no longer runs VIF1 (UNPACK/MPG/MSCAL -> VU1
++// microprograms -> XGKICK) and PATH3 GIF DMA on the EE thread. It copies the transfer data
++// (chain data is already gathered at kick time), queues one job per kick and returns. A
++// single worker thread runs the jobs in kick order, so PATH3 vs PATH1/PATH2 GS order is the
++// same as in synchronous mode. VIF0 stays synchronous on the EE thread.
++//
++// While a job is in flight its channel keeps CHCR.STR=1. When the worker finishes it posts
++// an EE scheduler Dmac event; the EE thread then publishes the completion exactly like the
++// synchronous path did (CHCR.STR clear, QWC=0, D_STAT CIS bit, DMAC cause -> handlers).
++//
++// EE accesses to state the worker owns drain the worker first: VU1 code/data memory,
++// VIF1 registers / FIFO, GIF control, the runtime's direct GS paths (GS::writeRegister /
++// processGIFPacket from a non-worker thread, native GIF chain shortcuts).
++
++#include <condition_variable>
++#include <memory>
++#include <deque>
++#include <thread>
++#include <pthread.h>
++
++extern std::atomic<uint64_t> g_ps2xVu1RunCycles;
++// vk22: EE cycles owed for host time the EE thread spent blocked on the worker (PS2X_VU1_ASYNC);
++// EeScheduler::checkpointDue accounts them (as idle-skipped cycles) at the next checkpoint.
++std::atomic<uint64_t> g_ps2xVu1ChargeCycles{0};
++std::atomic<uint64_t> g_ps2xVu1CatchCycles{0};
++namespace ps2x_vu1async_dbg
++{
++    // vk22c debug: last CSR-related EE events (EE thread only): kind, value, job index, finished, guest pc
++    struct Ev { char k; uint32_t v; uint64_t job, fin; };
++    Ev g_ring[64]; unsigned g_ringN = 0;
++    inline void ev(char k, uint32_t v, uint64_t job, uint64_t fin) { g_ring[g_ringN++ & 63u] = Ev{k, v, job, fin}; }
++} // vk22b: catch-up cycles added by EeScheduler (stats)
++thread_local bool g_ps2xEeHostThread = false;
++void ps2xVu1WaitTick() noexcept;                   // vk22e: EeScheduler.cpp, repays owed EE cycles mid-wait
++thread_local uint64_t g_ps2xVu1TickChargedNs = 0; // vk22e: blocked ns already charged by wait ticks  // vk22b: set by EeScheduler::checkpointDue (guest EE threads)
++
++namespace ps2x_vu1async
++{
++    bool asyncOn(); // vk22e
++    namespace
++    {
++        struct Item
++        {
++            bool gif = false;
++            std::vector<uint8_t> data;
++            uint32_t src = 0, qwc = 0, chain = 0; // VIF1 desync trace
++            uint32_t csrClear = 0;                // vk22: ordered GS CSR write-one-to-clear (no data)
++        };
++        struct Job
++        {
++            std::vector<Item> items;
++            bool hadGif = false;
++            bool hadVif1 = false;
++            size_t bytes = 0;
++            uint32_t fbrst = 0;
++        };
++        struct Completion
++        {
++            bool gif = false;
++            bool vif1 = false;
++            bool vpuSet = false;
++            uint32_t vpuBits = 0;
++        };
++        struct State
++        {
++            std::mutex m;
++            std::condition_variable workCv;
++            std::condition_variable idleCv;
++            std::deque<Job> queue;
++            std::vector<Completion> done;
++            uint64_t submitted = 0; // guarded by m
++            uint64_t finished = 0;  // guarded by m
++            std::atomic<uint64_t> finishedAtomic{0};
++            std::atomic<uint64_t> submittedAtomic{0};
++            PS2Memory *mem = nullptr;
++            std::thread::id workerId{};
++            bool started = false;
++            std::function<void()> notify;
++            // EE thread only
++            uint64_t applied = 0;
++            int busyGif = 0;
++            int busyVif1 = 0;
++            // stats
++            std::atomic<uint64_t> workerBusyNs{0};
++            std::atomic<uint64_t> drainWaitNs{0};
++            std::atomic<uint64_t> drains{0};
++            std::atomic<uint64_t> drainsWaited{0};
++            std::atomic<uint64_t> jobs{0};
++            std::atomic<uint64_t> bigJobs{0};
++            std::atomic<uint64_t> jobBytes{0};
++            std::atomic<uint64_t> busyPolls{0};
++            std::atomic<uint64_t> eeSpinNs{0}; // EE time from the first busy CHCR poll until it reads not-busy
++            std::atomic<uint64_t> inlineGif{0};
++            // vk22 async mode (EE thread only unless atomic)
++            bool virtFinish = false;            // EE-visible CSR.FINISH while jobs are in flight
++            uint64_t finClearJob = 0;           // job number of the last queued FINISH clear
++            uint64_t vsyncSub[8] = {};          // submitted count at the last 8 vsyncs
++            uint64_t vsyncN = 0;
++            std::atomic<uint64_t> virtPolls{0}; // CHCR polls answered idle while a job was in flight
++            std::atomic<uint64_t> virtCsr{0};   // CSR reads answered without a drain
++            std::atomic<uint64_t> csrOps{0};    // queued CSR clears
++            std::atomic<uint64_t> finScan{0};   // PATH3 jobs with a FINISH write
++            std::atomic<uint64_t> lagWaits{0};
++            std::atomic<uint64_t> lagWaitNs{0};
++            std::atomic<uint64_t> chargedNs{0};
++            std::atomic<uint64_t> rescues{0};
++            std::mutex reasonMutex;
++            std::unordered_map<std::string, uint64_t> waitReasons;
++            std::unordered_map<std::string, uint64_t> traceKeys; // EE thread only
++            std::chrono::steady_clock::time_point lastStats = std::chrono::steady_clock::now();
++        };
++
++        thread_local bool tlsIsWorker = false;
++        thread_local uint32_t tlsJobFbrst = 0;
++        thread_local bool tlsVpuSet = false;
++        thread_local uint32_t tlsVpuBits = 0;
++        std::function<uint32_t()> g_readFbrst;
++        std::function<void(uint32_t)> g_applyVpuStopBits;
++
++        State &st()
++        {
++            static State *s = new State(); // never destroyed: the worker is detached
++            return *s;
++        }
++
++        bool statsOn()
++        {
++            static const bool on = []() { const char *e = std::getenv("PS2X_VU1_THREAD_STATS"); return e && e[0] == '1'; }();
++            return on;
++        }
++
++        bool traceOn()
++        {
++            static const bool on = []() { const char *e = std::getenv("PS2X_VU1_THREAD_TRACE"); return e && e[0] == '1'; }();
++            return on;
++        }
++
++        bool drainOnPoll()
++        {
++            static const bool on = []() { const char *e = std::getenv("PS2X_VU1_THREAD_DRAIN_ON_POLL"); return e && e[0] == '1'; }();
++            return on;
++        }
++
++        uint64_t nowNs()
++        {
++            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                             std::chrono::steady_clock::now().time_since_epoch())
++                                             .count());
++        }
++
++        // ---- GS stage ------------------------------------------------------------------------
++        thread_local bool tlsIsGsStage = false;
++        // Ops are batched on the worker (PS2X_GS_STAGE_BATCH=<ops>, default 32; 1 = one op per
++        // hand-off) into one byte arena per batch; batches are recycled through a pool.
++        // PS2X_GS_STAGE_PIPE (default off, 1 = pipe): when on, the job's completion is posted by
++        // the stage after the job's last GS op, so the worker can start the next job's VIF/VU1
++        // while the stage finishes this one. That overlap lets job 2 write live VU1 mem, VIF
++        // regs, and any GS state still used by job 1's in-flight stage work (Ape Island hill
++        // triangles flicker between frames). Default is wait at job end. Completions stay in
++        // job order either way. EE-visible order is unchanged.
++        enum class GsOpKind : uint8_t
++        {
++            Submit,
++            Drain,
++            Complete,
++            CsrClear // vk22: path = CSR write-one-to-clear bits
++        };
++        struct GsOpHdr
++        {
++            GsOpKind kind = GsOpKind::Submit;
++            bool hl = false;
++            uint32_t path = 0;
++            uint32_t offset = 0;
++            uint32_t size = 0;
++            Completion completion{};
++        };
++        struct GsBatch
++        {
++            std::vector<GsOpHdr> ops;
++            std::vector<uint8_t> bytes;
++        };
++        struct GsStage
++        {
++            std::mutex m;
++            std::condition_variable workCv;
++            std::condition_variable doneCv;
++            std::deque<std::unique_ptr<GsBatch>> queue;
++            std::vector<std::unique_ptr<GsBatch>> pool;
++            uint64_t pushed = 0; // ops, guarded by m
++            uint64_t done = 0;   // ops, guarded by m
++            PS2Memory *mem = nullptr;
++            bool started = false;
++            std::atomic<uint64_t> busyNs{0};
++            std::atomic<uint64_t> waitNs{0};
++            std::atomic<uint64_t> ops{0};
++            std::atomic<uint64_t> batches{0};
++        };
++        GsStage &gsStage()
++        {
++            static GsStage *g = new GsStage(); // never destroyed: the thread is detached
++            return *g;
++        }
++        bool gsStageOn();
++        bool gsStagePipe()
++        {
++            static const bool on = []() { const char *e = std::getenv("PS2X_GS_STAGE_PIPE"); return e && e[0] == '1'; }();
++            return on;
++        }
++        size_t gsStageBatchOps()
++        {
++            static const size_t n = []() -> size_t {
++                const char *e = std::getenv("PS2X_GS_STAGE_BATCH");
++                const long v = e ? std::atol(e) : 0;
++                return v > 0 ? static_cast<size_t>(v) : 32u;
++            }();
++            return n;
++        }
++        thread_local std::unique_ptr<GsBatch> tlsGsBatch; // worker only
++
++        void postCompletion(const Completion &c)
++        {
++            State &s = st();
++            std::function<void()> notify;
++            {
++                std::lock_guard<std::mutex> lk(s.m);
++                s.done.push_back(c);
++                ++s.finished;
++                s.finishedAtomic.store(s.finished, std::memory_order_release);
++                notify = s.notify;
++            }
++            s.idleCv.notify_all();
++            if (notify)
++                notify();
++        }
++
++        void gsStageMain()
++        {
++            GsStage &g = gsStage();
++            tlsIsWorker = true; // GS code run here must not drain the worker (it waits for us)
++            tlsIsGsStage = true;
++            pthread_setname_np(pthread_self(), "GSStage");
++            std::vector<std::unique_ptr<GsBatch>> work;
++            for (;;)
++            {
++                PS2Memory *mem = nullptr;
++                {
++                    std::unique_lock<std::mutex> lk(g.m);
++                    g.workCv.wait(lk, [&]() { return !g.queue.empty(); });
++                    work.clear();
++                    while (!g.queue.empty())
++                    {
++                        work.push_back(std::move(g.queue.front()));
++                        g.queue.pop_front();
++                    }
++                    mem = g.mem;
++                }
++                for (auto &batch : work)
++                {
++                    const uint64_t t0 = nowNs();
++                    for (const GsOpHdr &op : batch->ops)
++                    {
++                        if (op.kind == GsOpKind::Complete)
++                        {
++                            postCompletion(op.completion);
++                            continue;
++                        }
++                        if (op.kind == GsOpKind::CsrClear)
++                        {
++                            if (mem)
++                                mem->gs().csr.fetch_and(~static_cast<uint64_t>(op.path), std::memory_order_acq_rel);
++                            continue;
++                        }
++                        try
++                        {
++                            if (!mem || !mem->m_gifArbiter)
++                                continue;
++                            if (op.kind == GsOpKind::Drain)
++                                mem->m_gifArbiter->drain();
++                            else
++                                mem->m_gifArbiter->submit(static_cast<GifPathId>(op.path), batch->bytes.data() + op.offset, op.size, op.hl);
++                        }
++                        catch (const std::exception &e)
++                        {
++                            std::fprintf(stderr, "[gsstage] op threw: %s\n", e.what());
++                        }
++                    }
++                    g.busyNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
++                    const size_t n = batch->ops.size();
++                    batch->ops.clear();
++                    batch->bytes.clear();
++                    {
++                        std::lock_guard<std::mutex> lk(g.m);
++                        g.done += n;
++                        if (g.pool.size() < 64u)
++                            g.pool.push_back(std::move(batch));
++                    }
++                    g.doneCv.notify_all();
++                }
++            }
++        }
++
++        // Worker: hand the current batch to the stage.
++        void gsStageFlush(PS2Memory &mem)
++        {
++            if (!tlsGsBatch || tlsGsBatch->ops.empty())
++                return;
++            GsStage &g = gsStage();
++            bool wake = false;
++            const size_t n = tlsGsBatch->ops.size();
++            {
++                std::lock_guard<std::mutex> lk(g.m);
++                if (!g.started)
++                {
++                    g.started = true;
++                    std::thread(gsStageMain).detach();
++                    std::fprintf(stderr, "[gsstage] GS stage thread started (PS2X_GS_STAGE=0 disables)\n");
++                }
++                g.mem = &mem;
++                wake = g.queue.empty();
++                g.queue.push_back(std::move(tlsGsBatch));
++                g.pushed += n;
++                if (!g.pool.empty())
++                {
++                    tlsGsBatch = std::move(g.pool.back());
++                    g.pool.pop_back();
++                }
++            }
++            g.ops.fetch_add(n, std::memory_order_relaxed);
++            g.batches.fetch_add(1, std::memory_order_relaxed);
++            if (wake)
++                g.workCv.notify_one();
++        }
++
++        // Worker: append one op to the current batch (data copied into the batch arena).
++        void gsStageAppend(PS2Memory &mem, GsOpKind kind, uint32_t path, const uint8_t *data, uint32_t size, bool hl,
++                           const Completion *completion = nullptr)
++        {
++            if (!tlsGsBatch)
++            {
++                tlsGsBatch = std::make_unique<GsBatch>();
++                tlsGsBatch->bytes.reserve(256u * 1024u);
++            }
++            GsBatch &b = *tlsGsBatch;
++            GsOpHdr h;
++            h.kind = kind;
++            h.hl = hl;
++            h.path = path;
++            h.offset = static_cast<uint32_t>(b.bytes.size());
++            h.size = size;
++            if (completion)
++                h.completion = *completion;
++            if (data && size)
++                b.bytes.insert(b.bytes.end(), data, data + size);
++            b.ops.push_back(h);
++            if (kind == GsOpKind::Complete || b.ops.size() >= gsStageBatchOps() || b.bytes.size() >= 256u * 1024u)
++                gsStageFlush(mem);
++        }
++
++        // Worker: wait until the GS stage has run every op queued so far.
++        void gsStageWait(PS2Memory &mem)
++        {
++            gsStageFlush(mem);
++            GsStage &g = gsStage();
++            const uint64_t t0 = nowNs();
++            std::unique_lock<std::mutex> lk(g.m);
++            if (g.done >= g.pushed)
++                return;
++            g.doneCv.wait(lk, [&]() { return g.done >= g.pushed; });
++            lk.unlock();
++            g.waitNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
++        }
++
++        void runJobItems(PS2Memory *mem, const Job &job)
++        {
++            for (const Item &it : job.items)
++            {
++                if (it.csrClear)
++                {
++                    // vk22: CSR W1C bits written by the EE after the GS work queued before them.
++                    if (tlsIsWorker && !tlsIsGsStage && gsStageOn())
++                        gsStageAppend(*mem, GsOpKind::CsrClear, it.csrClear, nullptr, 0u, false);
++                    else
++                        mem->gs().csr.fetch_and(~static_cast<uint64_t>(it.csrClear), std::memory_order_acq_rel);
++                    continue;
++                }
++                if (it.data.empty())
++                    continue;
++                if (it.gif)
++                {
++                    mem->m_seenGifCopy = true;
++                    mem->m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
++                    mem->submitGifPacket(GifPathId::Path3, it.data.data(), static_cast<uint32_t>(it.data.size()), false);
++                }
++                else
++                {
++                    ps2xVif1NoteTransfer(it.src, it.qwc, it.chain);
++                    mem->processVIF1Data(it.data.data(), static_cast<uint32_t>(it.data.size()));
++                }
++            }
++            if (mem->m_gifArbiter && !gsDeferDrain(*mem))
++                mem->m_gifArbiter->drain();
++            if (tlsIsWorker && gsStageOn() && !gsStagePipe())
++                gsStageWait(*mem);
++        }
++
++        void workerMain()
++        {
++            State &s = st();
++            tlsIsWorker = true;
++            pthread_setname_np(pthread_self(), "VU1Worker");
++            for (;;)
++            {
++                Job job;
++                PS2Memory *mem = nullptr;
++                {
++                    std::unique_lock<std::mutex> lk(s.m);
++                    s.workCv.wait(lk, [&]() { return !s.queue.empty(); });
++                    job = std::move(s.queue.front());
++                    s.queue.pop_front();
++                    mem = s.mem;
++                }
++                const uint64_t t0 = nowNs();
++                if (mem)
++                {
++                    try
++                    {
++                        tlsJobFbrst = job.fbrst;
++                        tlsVpuSet = false;
++                        runJobItems(mem, job);
++                    }
++                    catch (const std::exception &e)
++                    {
++                        std::fprintf(stderr, "[vu1thread] job threw: %s\n", e.what());
++                    }
++                }
++                s.workerBusyNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
++                const Completion completion{job.hadGif, job.hadVif1, tlsVpuSet, tlsVpuBits};
++                if (mem && gsStageOn() && gsStagePipe())
++                    gsStageAppend(*mem, GsOpKind::Complete, 0u, nullptr, 0u, false, &completion);
++                else
++                    postCompletion(completion);
++            }
++        }
++
++        void ensureStarted()
++        {
++            State &s = st();
++            std::lock_guard<std::mutex> lk(s.m);
++            if (s.started)
++                return;
++            s.started = true;
++            std::thread t(workerMain);
++            s.workerId = t.get_id();
++            t.detach();
++            std::fprintf(stderr, "[vu1thread] VIF1/VU1/GIF worker thread started (PS2X_VU1_THREAD=0 disables)\n");
++        }
++
++        void completeChannel(PS2Memory &mem, uint32_t channelBit, uint32_t channelBase)
++        {
++            static constexpr uint32_t D_STAT = 0x1000E010u;
++            uint32_t dstat = mem.m_ioRegisters.count(D_STAT) ? mem.m_ioRegisters[D_STAT] : 0u;
++            dstat |= (1u << channelBit);
++            const uint32_t status = dstat & 0x3FFu;
++            const uint32_t mask = (dstat >> 16) & 0x3FFu;
++            if ((status & mask) != 0u)
++                dstat |= (1u << 31);
++            else
++                dstat &= ~(1u << 31);
++            mem.m_ioRegisters[D_STAT] = dstat;
++            mem.queueCompletedDmacCause(channelBit);
++            mem.m_ioRegisters[channelBase + 0x00] &= ~0x100u;
++            // vk22g: do not zero QWC if this channel was kicked again while the old transfer
++            // was still in flight. applyCompletions already restores STR when busy>0, but a
++            // stomped QWC makes the next 0x153C00 / 0x114710 start see qwc==0 and drop the kick
++            // (missing F in the rescue ring, then a FINISH poll hang).
++            const bool stillBusy = (channelBase == 0x1000A000u) ? (st().busyGif > 0)
++                                  : (channelBase == 0x10009000u) ? (st().busyVif1 > 0)
++                                  : false;
++            if (!stillBusy)
++                mem.m_ioRegisters[channelBase + 0x20] = 0;
++        }
++
++        void maybeStats()
++        {
++            State &s = st();
++            if (!statsOn())
++                return;
++            const auto now = std::chrono::steady_clock::now();
++            const double span = std::chrono::duration<double>(now - s.lastStats).count();
++            if (span < 5.0)
++                return;
++            s.lastStats = now;
++            std::string reasons;
++            {
++                std::lock_guard<std::mutex> lk(s.reasonMutex);
++                for (auto &kv : s.waitReasons)
++                    reasons += " " + kv.first + "=" + std::to_string(kv.second);
++                s.waitReasons.clear();
++            }
++            const uint64_t busyNsSnap = s.workerBusyNs.exchange(0);
++            std::fprintf(stderr,
++                         "[vu1thread:stats] jobs=%llu (big %llu, %.1f MB) worker busy %.0f%% VU1 %.1f Mcyc/busy-s | EE drains=%llu waited=%llu (%.0f ms) busyPolls=%llu spin %.0f ms inlineGif=%llu |%s\n",
++                         (unsigned long long)s.jobs.exchange(0), (unsigned long long)s.bigJobs.exchange(0),
++                         s.jobBytes.exchange(0) / 1048576.0, 100.0 * (busyNsSnap / 1e9) / span,
++                         busyNsSnap ? (g_ps2xVu1RunCycles.exchange(0) * 1e3 / double(busyNsSnap)) : 0.0,
++                         (unsigned long long)s.drains.exchange(0), (unsigned long long)s.drainsWaited.exchange(0),
++                         s.drainWaitNs.exchange(0) / 1e6, (unsigned long long)s.busyPolls.exchange(0), s.eeSpinNs.exchange(0) / 1e6, (unsigned long long)s.inlineGif.exchange(0), reasons.c_str());
++            if (asyncOn())
++                std::fprintf(stderr, "[vu1async:stats] virtual polls=%llu csr=%llu csr-clears=%llu finish-scans=%llu | lag waits=%llu (%.0f ms) | charged %.0f ms catch-up %.0f ms\n",
++                             (unsigned long long)s.virtPolls.exchange(0), (unsigned long long)s.virtCsr.exchange(0),
++                             (unsigned long long)s.csrOps.exchange(0), (unsigned long long)s.finScan.exchange(0),
++                             (unsigned long long)s.lagWaits.exchange(0), s.lagWaitNs.exchange(0) / 1e6, s.chargedNs.exchange(0) / 1e6,
++                             g_ps2xVu1CatchCycles.exchange(0) / 294912.0);
++            if (gsStageOn())
++                std::fprintf(stderr, "[vu1thread:stats] GS stage busy %.0f%%, worker waited %.0f ms for it, %llu ops in %llu batches\n",
++                             100.0 * (gsStage().busyNs.exchange(0) / 1e9) / span, gsStage().waitNs.exchange(0) / 1e6,
++                             (unsigned long long)gsStage().ops.exchange(0), (unsigned long long)gsStage().batches.exchange(0));
++            if (traceOn() && !s.traceKeys.empty())
++            {
++                std::vector<std::pair<uint64_t, std::string>> v;
++                for (auto &kv : s.traceKeys)
++                    v.emplace_back(kv.second, kv.first);
++                std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.first > b.first; });
++                for (size_t i = 0; i < v.size() && i < 8; ++i)
++                    std::fprintf(stderr, "[vu1thread:trace] %8llu x %s\n", (unsigned long long)v[i].first, v[i].second.c_str());
++                s.traceKeys.clear();
++            }
++        }
++
++        void chargeBlocked(uint64_t ns, bool fromTick = false); // vk22e: forward decls for waitReport
++        bool chargeOn();
++        // vk22b: idleCv wait that reports a stall (state dump) every 2 s instead of blocking silently.
++        template <class Pred>
++        void waitReport(std::unique_lock<std::mutex> &lk, Pred pred, const char *what, uint64_t target)
++        {
++            State &s = st();
++            unsigned n = 0;
++            // vk22e: on a guest EE thread, wake every PS2X_VU1_ASYNC_TICK_MS (default 2, 0 = off) and repay the
++            // blocked time as EE cycles right away, so the IOP (and SPU2 audio) keeps producing during long waits
++            // instead of in one burst after them (gaps near the 85 ms audio ring target gave stutter/warble).
++            static const int s_tickMs = []() { const char *e = std::getenv("PS2X_VU1_ASYNC_TICK_MS"); const int v = e ? std::atoi(e) : 2; return v < 0 ? 0 : v; }();
++            if (s_tickMs > 0 && g_ps2xEeHostThread && asyncOn() && chargeOn())
++            {
++                uint64_t last = nowNs(), sinceReport = 0;
++                while (!s.idleCv.wait_for(lk, std::chrono::milliseconds(s_tickMs), pred))
++                {
++                    const uint64_t now = nowNs(), slice = now - last;
++                    last = now;
++                    g_ps2xVu1TickChargedNs += slice;
++                    chargeBlocked(slice, true);
++                    lk.unlock();
++                    ps2xVu1WaitTick();
++                    lk.lock();
++                    sinceReport += slice;
++                    if (sinceReport >= 2000000000ull)
++                    {
++                        sinceReport = 0;
++                        ++n;
++                        std::fprintf(stderr, "[vu1async:stall] EE waited %us in %s: target=%llu finished=%llu submitted=%llu queue=%zu done=%zu busyVif1=%d busyGif=%d\n",
++                                     n * 2u, what, (unsigned long long)target, (unsigned long long)s.finished,
++                                     (unsigned long long)s.submitted, s.queue.size(), s.done.size(), (int)s.busyVif1, (int)s.busyGif);
++                    }
++                }
++                return;
++            }
++            while (!s.idleCv.wait_for(lk, std::chrono::seconds(2), pred))
++            {
++                ++n;
++                std::fprintf(stderr, "[vu1async:stall] EE waited %us in %s: target=%llu finished=%llu submitted=%llu queue=%zu done=%zu busyVif1=%d busyGif=%d\n",
++                             n * 2u, what, (unsigned long long)target, (unsigned long long)s.finished,
++                             (unsigned long long)s.submitted, s.queue.size(), s.done.size(), (int)s.busyVif1, (int)s.busyGif);
++            }
++        }
++
++        // Wait (any thread) until the worker has run everything submitted before this call.
++        // Snapshot semantics: a thread that is not the submitter must not wait for "idle",
++        // because the EE may keep the queue non-empty forever.
++        uint64_t waitIdle(const char *reason)
++        {
++            State &s = st();
++            const uint64_t target = s.submittedAtomic.load(std::memory_order_acquire);
++            if (s.finishedAtomic.load(std::memory_order_acquire) >= target)
++                return 0u;
++            const uint64_t t0 = nowNs();
++            {
++                std::unique_lock<std::mutex> lk(s.m);
++                waitReport(lk, [&]() { return s.finished >= target; }, reason ? reason : "drain", target);
++            }
++            const uint64_t waited = nowNs() - t0;
++            s.drainWaitNs.fetch_add(waited, std::memory_order_relaxed);
++            s.drainsWaited.fetch_add(1, std::memory_order_relaxed);
++            if (statsOn() && reason)
++            {
++                std::lock_guard<std::mutex> lk(s.reasonMutex);
++                ++s.waitReasons[reason];
++            }
++            return waited;
++        }
++
++        // vk22: owe the EE the host time it spent blocked (EE thread only).
++        void chargeBlocked(uint64_t ns, bool fromTick);
++
++        std::vector<uint8_t> gatherLinear(PS2Memory &mem, uint32_t srcAddr, uint32_t qwc, bool fromScratchpad)
++        {
++            std::vector<uint8_t> out;
++            if (qwc == 0)
++                return out;
++            uint32_t srcPhys = 0;
++            try
++            {
++                srcPhys = mem.translateAddress(srcAddr);
++            }
++            catch (const std::exception &)
++            {
++                return out;
++            }
++            const uint64_t bytes64 = static_cast<uint64_t>(qwc) * 16ull;
++            uint32_t bytesLeft = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
++            const uint8_t *base = fromScratchpad ? mem.m_scratchpad : mem.m_rdram;
++            const uint32_t size = fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
++            out.reserve(bytesLeft);
++            while (bytesLeft > 0)
++            {
++                if (srcPhys >= size)
++                    srcPhys = 0;
++                uint32_t chunk = bytesLeft;
++                if (srcPhys + chunk > size)
++                    chunk = size - srcPhys;
++                if (chunk == 0)
++                    break;
++                out.insert(out.end(), base + srcPhys, base + srcPhys + chunk);
++                bytesLeft -= chunk;
++                srcPhys += chunk;
++            }
++            return out;
++        }
++    } // namespace
++
++    bool enabled()
++    {
++        static const bool on = []() {
++            // Default on (stable + faster in the ship-deck scene, 2026-11-17). PS2X_VU1_THREAD=0
++            // restores the old fully synchronous VIF1/VU1/GIF path on the EE thread.
++            const char *e = std::getenv("PS2X_VU1_THREAD");
++            return !(e && e[0] == '0');
++        }();
++        return on;
++    }
++
++    bool onWorkerThread()
++    {
++        return tlsIsWorker;
++    }
++
++    namespace
++    {
++        bool gsStageOn()
++        {
++            static const bool on = []() {
++                const char *e = std::getenv("PS2X_GS_STAGE");
++                return !(e && e[0] == '0');
++            }();
++            return on && enabled();
++        }
++    }
++
++    bool asyncOn()
++    {
++        static const bool on = []() {
++            const char *e = std::getenv("PS2X_VU1_ASYNC");
++            const bool v = !(e && e[0] == '0');
++            if (v && enabled())
++                std::fprintf(stderr, "[vu1async] EE/VU1 overlap on (PS2X_VU1_ASYNC=0 disables)\n");
++            return v;
++        }();
++        return on && enabled();
++    }
++
++    namespace
++    {
++        bool chargeOn()
++        {
++            static const bool on = []() { const char *e = std::getenv("PS2X_VU1_ASYNC_CHARGE"); return !(e && e[0] == '0'); }();
++            return on;
++        }
++
++        void chargeBlocked(uint64_t ns, bool fromTick)
++        {
++            if (!fromTick)
++            {
++                // vk22e: the part of this wait that the ticks already charged
++                const uint64_t done = std::min(ns, g_ps2xVu1TickChargedNs);
++                g_ps2xVu1TickChargedNs = 0;
++                ns -= done;
++            }
++            if (!ns || !asyncOn() || !chargeOn())
++                return;
++            st().chargedNs.fetch_add(ns, std::memory_order_relaxed);
++            // 294.912 MHz EE clock
++            g_ps2xVu1ChargeCycles.fetch_add(ns * 294912ull / 1000000ull, std::memory_order_relaxed);
++        }
++
++        // Does a PATH3 packet contain a FINISH (0x61) register write? PACKED A+D and REGLIST are scanned,
++        // IMAGE data is skipped. Stops at the end of the data.
++        bool gifHasFinish(const std::vector<uint8_t> &d)
++        {
++            size_t p = 0;
++            const size_t n = d.size() & ~size_t(15);
++            while (p + 16 <= n)
++            {
++                uint64_t lo, hi;
++                std::memcpy(&lo, d.data() + p, 8);
++                std::memcpy(&hi, d.data() + p + 8, 8);
++                p += 16;
++                const uint32_t nloop = static_cast<uint32_t>(lo & 0x7FFFu);
++                const uint32_t flg = static_cast<uint32_t>((lo >> 58) & 3u);
++                uint32_t nreg = static_cast<uint32_t>((lo >> 60) & 0xFu);
++                if (nreg == 0)
++                    nreg = 16;
++                if (flg == 0u) // PACKED
++                {
++                    for (uint32_t l = 0; l < nloop && p + 16 <= n; ++l)
++                        for (uint32_t r = 0; r < nreg && p + 16 <= n; ++r, p += 16)
++                            if (((hi >> (r * 4u)) & 0xFu) == 0xEu && d[p + 8] == 0x61u)
++                                return true;
++                }
++                else if (flg == 1u) // REGLIST: 64-bit words, padded to a qword
++                {
++                    const uint64_t words = static_cast<uint64_t>(nloop) * nreg;
++                    p += static_cast<size_t>(((words + 1u) / 2u) * 16u);
++                }
++                else // IMAGE
++                    p += static_cast<size_t>(nloop) * 16u;
++            }
++            return false;
++        }
++
++        // EE thread: queue a job (kick order).
++        void enqueueJob(PS2Memory &mem, Job &&job)
++        {
++            State &s = st();
++            {
++                std::lock_guard<std::mutex> lk(s.m);
++                s.mem = &mem;
++                s.queue.push_back(std::move(job));
++                ++s.submitted;
++                s.submittedAtomic.store(s.submitted, std::memory_order_release);
++            }
++            s.workCv.notify_one();
++        }
++
++        uint64_t inFlight()
++        {
++            State &s = st();
++            return s.submittedAtomic.load(std::memory_order_relaxed) - s.finishedAtomic.load(std::memory_order_acquire);
++        }
++    }
++
++    namespace
++    {
++        // vk22c debug: a CSR poll streak that never sees FINISH (the game's FINISH wait at 0x16c410 hung once).
++        std::string ringText()
++        {
++            std::string r;
++            char b[64];
++            for (unsigned i = 0; i < 24u && i < ps2x_vu1async_dbg::g_ringN; ++i)
++            {
++                const auto &e = ps2x_vu1async_dbg::g_ring[(ps2x_vu1async_dbg::g_ringN - 1u - i) & 63u];
++                std::snprintf(b, sizeof(b), " %c%x@%llu/%llu", e.k, e.v, (unsigned long long)e.job, (unsigned long long)e.fin);
++                r += b;
++            }
++            return r;
++        }
++
++        // vk22d: FINISH-wait rescue. The worker and GS stage are idle (everything the EE queued has run), the EE keeps
++        // polling CSR without FINISH and has queued no new work for PS2X_VU1_ASYNC_RESCUE_MS (default 250, 0 = off):
++        // nothing can ever raise FINISH, so the game is hung (seen once at sea: 0x16c410 FINISH poll, FINISH erased by a
++        // W1C clear ordered after it). Raise FINISH, which is true anyway (the GS has finished all work). A spurious
++        // FINISH is harmless here: every game sync routine clears CSR.FINISH before kicking its FINISH packet.
++        bool rescueFinish(uint64_t raw)
++        {
++            static const uint64_t s_ms = []() -> uint64_t { const char *e = std::getenv("PS2X_VU1_ASYNC_RESCUE_MS"); return e ? std::strtoull(e, nullptr, 10) : 250u; }();
++            static thread_local uint64_t t0 = 0, sub0 = ~0ull, polls = 0;
++            static std::atomic<uint32_t> s_logged{0};
++            if (!s_ms)
++                return false;
++            State &s = st();
++            const uint64_t sub = s.submittedAtomic.load(std::memory_order_relaxed) + s.inlineGif.load(std::memory_order_relaxed); // any new GS work
++            const uint64_t now = nowNs();
++            if (sub != sub0 || (raw & 0x2ull)) { sub0 = sub; t0 = now; polls = 0; return false; }
++            if (++polls < 4096u || now - t0 < s_ms * 1000000ull)
++                return false;
++            t0 = now; polls = 0;
++            s.rescues.fetch_add(1, std::memory_order_relaxed);
++            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 20u)
++                std::fprintf(stderr, "[vu1async] FINISH rescue: EE polled CSR %llu ms with the GS idle and no FINISH (raw=%llx); recent:%s\n",
++                             (unsigned long long)s_ms, (unsigned long long)raw, ringText().c_str());
++            return true;
++        }
++
++        void noteCsrPoll(bool fin, bool idle, uint64_t raw)
++        {
++            static thread_local uint64_t streak = 0, t0 = 0, lastDump = 0;
++            if (fin) { streak = 0; return; }
++            if (++streak == 1u) { t0 = nowNs(); return; }
++            if ((streak & 0xFFFFu) != 0u)
++                return;
++            const uint64_t now = nowNs();
++            if (now - t0 < 2000000000ull || now - lastDump < 2000000000ull)
++                return;
++            lastDump = now;
++            State &s = st();
++            GsStage &g = gsStage();
++            uint64_t gp = 0, gd = 0; size_t gq = 0;
++            { std::lock_guard<std::mutex> lk(g.m); gp = g.pushed; gd = g.done; gq = g.queue.size(); }
++            {
++                std::string r;
++                char b[64];
++                for (unsigned i = 0; i < 24u && i < ps2x_vu1async_dbg::g_ringN; ++i)
++                {
++                    const auto &e = ps2x_vu1async_dbg::g_ring[(ps2x_vu1async_dbg::g_ringN - 1u - i) & 63u];
++                    std::snprintf(b, sizeof(b), " %c%x@%llu/%llu", e.k, e.v, (unsigned long long)e.job, (unsigned long long)e.fin);
++                    r += b;
++                }
++                std::fprintf(stderr, "[vu1async:finwait] recent (newest first; W=csr write, Q=queued clear, F=finish scan, I=inline gif, V=idle read):%s\n", r.c_str());
++            }
++            std::fprintf(stderr, "[vu1async:finwait] %llu polls / %.1fs without FINISH: idle=%d raw=%llx virt=%d finClearJob=%llu submitted=%llu finished=%llu applied=%llu stage pushed=%llu done=%llu q=%zu inlineGif=%llu\n",
++                         (unsigned long long)streak, (now - t0) / 1e9, (int)idle, (unsigned long long)raw, (int)s.virtFinish,
++                         (unsigned long long)s.finClearJob, (unsigned long long)s.submittedAtomic.load(), (unsigned long long)s.finishedAtomic.load(),
++                         (unsigned long long)s.applied, (unsigned long long)gp, (unsigned long long)gd, gq, (unsigned long long)s.inlineGif.load());
++        }
++    }
++
++    bool privCsrRead(PS2Memory &mem, uint64_t &rawCsr)
++    {
++        if (!asyncOn() || onWorkerThread())
++            return false;
++        State &s = st();
++        if (inFlight() == 0u)
++        {
++            // Worker idle: the real register is current (a queued FINISH has run, queued clears too).
++            applyCompletions(mem);
++            uint64_t raw = mem.gs().csr.load(std::memory_order_acquire);
++            if (rescueFinish(raw))
++            {
++                mem.gs().csr.fetch_or(0x2ull, std::memory_order_acq_rel);
++                raw |= 0x2ull;
++            }
++            s.virtFinish = (raw & 0x2ull) != 0u;
++            {
++                static uint64_t s_lastIdleRaw = ~0ull;
++                if ((raw & 0x3ull) != s_lastIdleRaw)
++                {
++                    s_lastIdleRaw = raw & 0x3ull;
++                    ps2x_vu1async_dbg::ev('V', static_cast<uint32_t>(raw & 0x3ull), s.submittedAtomic.load(), s.finishedAtomic.load());
++                }
++            }
++            noteCsrPoll(s.virtFinish, true, raw);
++            return false;
++        }
++        const uint64_t raw = mem.gs().csr.load(std::memory_order_acquire);
++        // A real FINISH (e.g. from a GIF packet run inline) counts unless the EE cleared it since and that
++        // clear is still queued.
++        const bool clearPending = s.finishedAtomic.load(std::memory_order_acquire) < s.finClearJob;
++        const bool fin = s.virtFinish || ((raw & 0x2ull) != 0u && !clearPending);
++        rawCsr = (raw & ~0x2ull) | (fin ? 0x2ull : 0u);
++        s.virtCsr.fetch_add(1, std::memory_order_relaxed);
++        noteCsrPoll(fin, false, raw);
++        return true;
++    }
++
++    bool privCsrWrite(PS2Memory &mem, uint32_t off, uint64_t value, bool full)
++    {
++        if (!asyncOn() || onWorkerThread())
++            return false;
++        State &s = st();
++        const uint32_t low = full ? static_cast<uint32_t>(value) : (off == 0u ? static_cast<uint32_t>(value) : 0u);
++        ps2x_vu1async_dbg::ev('W', low, s.submittedAtomic.load(), s.finishedAtomic.load());
++        if (inFlight() == 0u)
++        {
++            if (low & 0x2u)
++                s.virtFinish = false;
++            return false; // direct path (nothing to drain)
++        }
++        if (low & 0x200u) // RESET: keep the synchronous path
++            return false;
++        // Non-W1C bits are EE-side state: apply now. W1C bits (SIGNAL/FINISH) clear events the queued GS
++        // work may still raise, so they run in order behind it.
++        if (full)
++            writeCsrFull(mem.gs().csr, value & ~0x3ull);
++        else
++            writeCsrHalf(mem.gs().csr, off, off == 0u ? (static_cast<uint32_t>(value) & ~0x3u) : static_cast<uint32_t>(value));
++        const uint32_t w1c = low & 0x3u;
++        if (w1c)
++        {
++            if (w1c & 0x2u)
++                s.virtFinish = false;
++            ensureStarted();
++            Job job;
++            Item it;
++            it.csrClear = w1c;
++            job.items.push_back(std::move(it));
++            s.csrOps.fetch_add(1, std::memory_order_relaxed);
++            enqueueJob(mem, std::move(job));
++            if (w1c & 0x2u)
++                s.finClearJob = s.submittedAtomic.load(std::memory_order_relaxed);
++            ps2x_vu1async_dbg::ev('Q', w1c, s.submittedAtomic.load(), s.finishedAtomic.load());
++        }
++        return true;
++    }
++
++    void onVsync(PS2Memory &mem)
++    {
++        (void)mem;
++        if (!asyncOn())
++            return;
++        static const uint64_t s_lag = []() -> uint64_t {
++            const char *e = std::getenv("PS2X_VU1_ASYNC_LAG");
++            const long v = e ? std::atol(e) : 2;
++            return static_cast<uint64_t>(std::min<long>(7, std::max<long>(1, v)));
++        }();
++        State &s = st();
++        s.vsyncSub[s.vsyncN & 7u] = s.submittedAtomic.load(std::memory_order_relaxed);
++        ++s.vsyncN;
++        if (s.vsyncN <= s_lag)
++            return;
++        const uint64_t target = s.vsyncSub[(s.vsyncN - 1u - s_lag) & 7u];
++        if (s.finishedAtomic.load(std::memory_order_acquire) >= target)
++            return;
++        const uint64_t t0 = nowNs();
++        {
++            std::unique_lock<std::mutex> lk(s.m);
++            waitReport(lk, [&]() { return s.finished >= target; }, "vsync-lag", target);
++        }
++        const uint64_t waited = nowNs() - t0;
++        s.lagWaits.fetch_add(1, std::memory_order_relaxed);
++        s.lagWaitNs.fetch_add(waited, std::memory_order_relaxed);
++        chargeBlocked(waited);
++    }
++
++    bool gsDeferSubmit(PS2Memory &mem, uint32_t pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl)
++    {
++        if (!tlsIsWorker || tlsIsGsStage || !gsStageOn() || !data)
++            return false;
++        gsStageAppend(mem, GsOpKind::Submit, pathId, data, sizeBytes, path2DirectHl);
++        return true;
++    }
++
++    bool gsDeferDrain(PS2Memory &mem)
++    {
++        if (!tlsIsWorker || tlsIsGsStage || !gsStageOn())
++            return false;
++        gsStageAppend(mem, GsOpKind::Drain, 0u, nullptr, 0u, false);
++        return true;
++    }
++
++    void setNotify(std::function<void()> fn)
++    {
++        State &s = st();
++        std::lock_guard<std::mutex> lk(s.m);
++        s.notify = std::move(fn);
++    }
++
++    void setContextHooks(std::function<uint32_t()> readFbrst, std::function<void(uint32_t)> applyVpuStopBits)
++    {
++        g_readFbrst = std::move(readFbrst);
++        g_applyVpuStopBits = std::move(applyVpuStopBits);
++    }
++
++    uint32_t workerFbrst()
++    {
++        return tlsJobFbrst;
++    }
++
++    void workerNoteVpuStopBits(uint32_t bits)
++    {
++        tlsVpuSet = true;
++        tlsVpuBits = bits;
++    }
++
++    bool applyCompletions(PS2Memory &mem)
++    {
++        State &s = st();
++        if (s.finishedAtomic.load(std::memory_order_acquire) == s.applied)
++            return false;
++        std::vector<Completion> done;
++        {
++            std::lock_guard<std::mutex> lk(s.m);
++            done.swap(s.done);
++        }
++        for (const Completion &c : done)
++        {
++            if (c.vpuSet && g_applyVpuStopBits)
++                g_applyVpuStopBits(c.vpuBits);
++            if (c.gif)
++            {
++                --s.busyGif;
++                completeChannel(mem, 2u, 0x1000A000u);
++            }
++            if (c.vif1)
++            {
++                --s.busyVif1;
++                completeChannel(mem, 1u, 0x10009000u);
++            }
++        }
++        // A channel that was kicked again while busy must keep STR set.
++        if (s.busyGif > 0)
++            mem.m_ioRegisters[0x1000A000u] |= 0x100u;
++        if (s.busyVif1 > 0)
++            mem.m_ioRegisters[0x10009000u] |= 0x100u;
++        s.applied += done.size();
++        maybeStats();
++        return !done.empty();
++    }
++
++    void drain(PS2Memory &mem, const char *reason)
++    {
++        if (!enabled() || onWorkerThread())
++            return;
++        st().drains.fetch_add(1, std::memory_order_relaxed);
++        chargeBlocked(waitIdle(reason));
++        applyCompletions(mem);
++    }
++
++    void drainIfOffWorker(const char *reason)
++    {
++        if (!enabled() || onWorkerThread())
++            return;
++        const uint64_t waited = waitIdle(reason);
++        if (g_ps2xEeHostThread) // vk22b: GS-direct / readback drains on an EE thread are blocked EE time too
++            chargeBlocked(waited);
++    }
++
++    // EE thread, from processPendingTransfers(): move GIF + VIF1 transfers into a worker job.
++    void takeTransfers(PS2Memory &mem)
++    {
++        State &s = st();
++        if (mem.m_pendingGifTransfers.empty() && mem.m_pendingVif1Transfers.empty())
++            return;
++        // GIF-only kick while the worker is idle: nothing queued can be overtaken, so let the
++        // synchronous path in processPendingTransfers() run it on the EE thread right away
++        // (immediate completion, no thread round trip). Front-end text/sprite code kicks
++        // tens of thousands of tiny PATH3 packets per second and polls for each one; through
++        // the worker it ran at ~4 vsync/s and missed menu input. PS2X_VU1_THREAD_GIF_INLINE=0
++        // sends every GIF kick to the worker.
++        static const bool s_gifInline = []() {
++            const char *e = std::getenv("PS2X_VU1_THREAD_GIF_INLINE");
++            return !(e && e[0] == '0');
++        }();
++        if (s_gifInline && mem.m_pendingVif1Transfers.empty() &&
++            s.finishedAtomic.load(std::memory_order_acquire) == s.submittedAtomic.load(std::memory_order_relaxed))
++        {
++            if (s.applied != s.finishedAtomic.load(std::memory_order_acquire))
++                applyCompletions(mem);
++            s.inlineGif.fetch_add(1, std::memory_order_relaxed);
++            if (!mem.m_pendingGifTransfers.empty())
++                ps2x_vu1async_dbg::ev('I', mem.m_pendingGifTransfers.front().qwc, s.submittedAtomic.load(), s.finishedAtomic.load());
++            return;
++        }
++        ensureStarted();
++        Job job;
++        // GIF_STAT.FQC as the synchronous path reports it.
++        uint32_t observedGifQwc = 0u;
++        for (const auto &transfer : mem.m_pendingGifTransfers)
++        {
++            const uint64_t transferQwc = !transfer.chainData.empty() ? (transfer.chainData.size() / 16u) : transfer.qwc;
++            observedGifQwc = static_cast<uint32_t>(std::min<uint64_t>(16u, static_cast<uint64_t>(observedGifQwc) + transferQwc));
++        }
++        if (observedGifQwc != 0u)
++        {
++            constexpr uint32_t kGifStat = 0x10003020u;
++            constexpr uint32_t kGifFqcMask = 0x1F000000u;
++            uint32_t &gifStat = mem.m_ioRegisters[kGifStat];
++            gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
++            g_ps2xGifFqcPending = true;
++        }
++        auto take = [&](std::vector<PS2Memory::PendingTransfer> &list, bool gif) {
++            for (auto &p : list)
++            {
++                if (traceOn())
++                {
++                    const uint32_t base = gif ? 0x1000A000u : 0x10009000u;
++                    char key[192];
++                    uint32_t w[4] = {};
++                    if (p.chainData.size() >= 16)
++                        std::memcpy(w, p.chainData.data(), 16);
++                    std::snprintf(key, sizeof(key), "%s src=%08x qwc=%u chain=%zu chcr=%08x tadr=%08x first=%08x_%08x_%08x_%08x",
++                                  gif ? "GIF " : "VIF1", p.srcAddr, p.qwc, p.chainData.size(), mem.m_ioRegisters[base],
++                                  mem.m_ioRegisters[base + 0x30], w[0], w[1], w[2], w[3]);
++                    ++s.traceKeys[key];
++                }
++                Item it;
++                it.gif = gif;
++                it.src = p.srcAddr;
++                it.qwc = p.qwc;
++                it.chain = static_cast<uint32_t>(p.chainData.size());
++                if (!p.chainData.empty())
++                    it.data = std::move(p.chainData);
++                else
++                    it.data = gatherLinear(mem, p.srcAddr, p.qwc, p.fromScratchpad);
++                if (gif)
++                {
++                    it.data.resize(it.data.size() & ~size_t(15)); // GIF consumes whole qwords only
++                    if (asyncOn() && gifHasFinish(it.data))
++                    {
++                        s.virtFinish = true; // vk22: the GS will set CSR.FINISH when it runs this
++                        ps2x_vu1async_dbg::ev('F', static_cast<uint32_t>(it.data.size() / 16u), s.submittedAtomic.load() + 1u, s.finishedAtomic.load());
++                        s.finScan.fetch_add(1, std::memory_order_relaxed);
++                    }
++                }
++                job.bytes += it.data.size();
++                job.items.push_back(std::move(it));
++            }
++        };
++        job.fbrst = g_readFbrst ? g_readFbrst() : 0u;
++        job.hadGif = !mem.m_pendingGifTransfers.empty();
++        job.hadVif1 = !mem.m_pendingVif1Transfers.empty();
++        take(mem.m_pendingGifTransfers, true);
++        take(mem.m_pendingVif1Transfers, false);
++        mem.m_pendingGifTransfers.clear();
++        mem.m_pendingVif1Transfers.clear();
++        // Debug: PS2X_VU1_THREAD_INLINE=1 runs the job right here on the EE thread
++        // (all other async hooks stay active) to isolate thread-affinity bugs.
++        static const bool s_inlineDebug = []() { const char *e = std::getenv("PS2X_VU1_THREAD_INLINE"); return e && e[0] == '1'; }();
++        if (s_inlineDebug)
++        {
++            runJobItems(&mem, job);
++            if (job.hadGif)
++                completeChannel(mem, 2u, 0x1000A000u);
++            if (job.hadVif1)
++                completeChannel(mem, 1u, 0x10009000u);
++            return;
++        }
++        if (job.hadGif)
++            ++s.busyGif;
++        if (job.hadVif1)
++            ++s.busyVif1;
++        s.jobs.fetch_add(1, std::memory_order_relaxed);
++        s.jobBytes.fetch_add(job.bytes, std::memory_order_relaxed);
++        if (job.bytes >= 256u * 1024u)
++            s.bigJobs.fetch_add(1, std::memory_order_relaxed);
++        enqueueJob(mem, std::move(job));
++        // Debug: PS2X_VU1_THREAD_SYNC=1 runs each job on the worker but waits for it here,
++        // so completion timing matches the synchronous path (isolates thread vs timing bugs).
++        static const bool s_syncDebug = []() { const char *e = std::getenv("PS2X_VU1_THREAD_SYNC"); return e && e[0] == '1'; }();
++        if (s_syncDebug)
++        {
++            waitIdle(nullptr);
++            applyCompletions(mem);
++            return;
++        }
++        // Backpressure: the EE must not run unboundedly ahead of the worker (input lag, memory).
++        // PS2X_VU1_THREAD_MAXJOBS=<n> (default 32 jobs in flight).
++        static const uint64_t s_maxJobs = []() -> uint64_t {
++            const char *e = std::getenv("PS2X_VU1_THREAD_MAXJOBS");
++            const long v = e ? std::atol(e) : 0;
++            return v > 0 ? static_cast<uint64_t>(v) : 32u;
++        }();
++        if (s.submittedAtomic.load(std::memory_order_relaxed) - s.finishedAtomic.load(std::memory_order_acquire) > s_maxJobs)
++        {
++            const uint64_t t0 = nowNs();
++            {
++                std::unique_lock<std::mutex> lk(s.m);
++                waitReport(lk, [&]() { return s.submitted - s.finished <= s_maxJobs / 2; }, "queue-full", s.submitted - s_maxJobs / 2);
++            }
++            const uint64_t waited = nowNs() - t0;
++            s.drainWaitNs.fetch_add(waited, std::memory_order_relaxed);
++            s.drainsWaited.fetch_add(1, std::memory_order_relaxed);
++            chargeBlocked(waited);
++            if (statsOn())
++            {
++                std::lock_guard<std::mutex> lk(s.reasonMutex);
++                ++s.waitReasons["queue-full"];
++            }
++        }
++    }
++
++    // EE thread: is a job for this DMA channel still in flight?
++    bool channelBusy(uint32_t channelBase)
++    {
++        State &s = st();
++        if (channelBase == 0x10009000u)
++            return s.busyVif1 > 0;
++        if (channelBase == 0x1000A000u)
++            return s.busyGif > 0;
++        return false;
++    }
++
++    bool chcrReadWhileBusy(PS2Memory &mem, uint32_t address, uint32_t &value)
++    {
++        static thread_local uint64_t tl_spinStart = 0;
++        const uint32_t channelBase = address & 0xFFFFFF00u;
++        if (!channelBusy(channelBase))
++        {
++            if (tl_spinStart)
++            {
++                st().eeSpinNs.fetch_add(nowNs() - tl_spinStart, std::memory_order_relaxed);
++                tl_spinStart = 0;
++            }
++            return false;
++        }
++        if (!tl_spinStart)
++            tl_spinStart = nowNs();
++        if (drainOnPoll())
++        {
++            drain(mem, "chcr-poll");
++            return false;
++        }
++        if (asyncOn())
++        {
++            // vk22: the transfer's data was copied at kick and later kicks queue behind it, so to the EE the
++            // channel is done. The completion (D_STAT CIS, DMAC interrupt) still arrives when the job ran.
++            st().virtPolls.fetch_add(1, std::memory_order_relaxed);
++            value = mem.m_ioRegisters[address] & ~0x100u;
++            return true;
++        }
++        // PS2X_EEVU1_OVERLAP=<n> (experiment, default off): a D1 CHCR poll reports the channel
++        // idle (STR=0) while at most n VIF1 jobs are still queued, so the EE builds the next
++        // packet while VU1 works. Data was copied at kick time; later kicks queue in order.
++        static const uint64_t s_overlap = []() -> uint64_t {
++            const char *e = std::getenv("PS2X_EEVU1_OVERLAP");
++            const long v = e ? std::atol(e) : 0;
++            return v > 0 ? static_cast<uint64_t>(v) : 0u;
++        }();
++        if (s_overlap && channelBase == 0x10009000u && (address & 0xFFu) == 0u)
++        {
++            State &s = st();
++            const uint64_t inFlight = s.submittedAtomic.load(std::memory_order_relaxed) - s.finishedAtomic.load(std::memory_order_acquire);
++            if (inFlight <= s_overlap)
++            {
++                value = mem.m_ioRegisters[address] & ~0x100u;
++                return true;
++            }
++        }
++        st().busyPolls.fetch_add(1, std::memory_order_relaxed);
++        value = mem.m_ioRegisters[address] | 0x100u;
++        return true;
++    }
++} // namespace ps2x_vu1async
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9cdfd70ca8 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
@@ -5501,139 +6827,6 @@ index 94be78914e25b111ee593160fb287d8b4618f0f2..7a21595a9800e01dbbdf7605e186eae9
                  return;
              }
              default:
-diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
-index 69742546fe840ca18a1a73bba2421d00499e1174..64f337e84bc4004cf2012c528580103be6108b61 100644
---- a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
-+++ b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
-@@ -36,15 +36,15 @@ void VU1Interpreter::execUpper(uint32_t instr)
-     float normalizedAcc[4];
-     for (uint32_t component = 0; component < 4u; ++component)
-     {
--        normalizedVs[component] = normalizeOperand(m_state.vf[fs][component]);
--        normalizedVt[component] = normalizeOperand(m_state.vf[ft][component]);
--        normalizedAcc[component] = normalizeOperand(m_state.acc[component]);
-+        normalizedVs[component] = vuNormOperand(m_state.vf[fs][component]);
-+        normalizedVt[component] = vuNormOperand(m_state.vf[ft][component]);
-+        normalizedAcc[component] = vuNormOperand(m_state.acc[component]);
-     }
-     const float *vs = normalizedVs;
-     const float *vt = normalizedVt;
-     const float *acc = normalizedAcc;
--    const float q = normalizeOperand(m_state.q);
--    const float i = normalizeOperand(m_state.i);
-+    const float q = vuNormOperand(m_state.q);
-+    const float i = vuNormOperand(m_state.i);
-     float result[4];
- 
-     // Upper opcode decoding (bits 5:0 of upper word)
-@@ -55,7 +55,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-     case 0x02:
-     case 0x03: // ADDbc
-     {
--        float bc = broadcast(vt, op & 3);
-+        float bc = vuNormOperand(vt[(op & 3) & 3u]);
-         for (int c = 0; c < 4; c++)
-             result[c] = vs[c] + bc;
-         applyFmacDest(vd, result, dest);
-@@ -66,7 +66,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-     case 0x06:
-     case 0x07: // SUBbc
-     {
--        float bc = broadcast(vt, op & 3);
-+        float bc = vuNormOperand(vt[(op & 3) & 3u]);
-         for (int c = 0; c < 4; c++)
-             result[c] = vs[c] - bc;
-         applyFmacDest(vd, result, dest);
-@@ -77,7 +77,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-     case 0x0A:
-     case 0x0B: // MADDbc
-     {
--        float bc = broadcast(vt, op & 3);
-+        float bc = vuNormOperand(vt[(op & 3) & 3u]);
-         for (int c = 0; c < 4; c++)
-             result[c] = acc[c] + vs[c] * bc;
-         applyFmacDest(vd, result, dest);
-@@ -88,7 +88,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-     case 0x0E:
-     case 0x0F: // MSUBbc
-     {
--        float bc = broadcast(vt, op & 3);
-+        float bc = vuNormOperand(vt[(op & 3) & 3u]);
-         for (int c = 0; c < 4; c++)
-             result[c] = acc[c] - vs[c] * bc;
-         applyFmacDest(vd, result, dest);
-@@ -99,7 +99,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-     case 0x12:
-     case 0x13: // MAXbc
-     {
--        float bc = broadcast(vt, op & 3);
-+        float bc = vuNormOperand(vt[(op & 3) & 3u]);
-         for (int c = 0; c < 4; c++)
-             result[c] = (vs[c] > bc) ? vs[c] : bc;
-         applyDest(vd, result, dest);
-@@ -110,7 +110,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-     case 0x16:
-     case 0x17: // MINIbc
-     {
--        float bc = broadcast(vt, op & 3);
-+        float bc = vuNormOperand(vt[(op & 3) & 3u]);
-         for (int c = 0; c < 4; c++)
-             result[c] = (vs[c] < bc) ? vs[c] : bc;
-         applyDest(vd, result, dest);
-@@ -121,7 +121,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-     case 0x1A:
-     case 0x1B: // MULbc
-     {
--        float bc = broadcast(vt, op & 3);
-+        float bc = vuNormOperand(vt[(op & 3) & 3u]);
-         for (int c = 0; c < 4; c++)
-             result[c] = vs[c] * bc;
-         applyFmacDest(vd, result, dest);
-@@ -249,7 +249,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-         case 0x02:
-         case 0x03: // ADDAbc
-         {
--            float bc = broadcast(vt, specialOp & 3);
-+            float bc = vuNormOperand(vt[(specialOp & 3) & 3u]);
-             for (int c = 0; c < 4; c++)
-                 result[c] = vs[c] + bc;
-             applyFmacDestAcc(result, dest);
-@@ -260,7 +260,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-         case 0x06:
-         case 0x07: // SUBAbc
-         {
--            float bc = broadcast(vt, specialOp & 3);
-+            float bc = vuNormOperand(vt[(specialOp & 3) & 3u]);
-             for (int c = 0; c < 4; c++)
-                 result[c] = vs[c] - bc;
-             applyFmacDestAcc(result, dest);
-@@ -271,7 +271,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-         case 0x0A:
-         case 0x0B: // MADDAbc
-         {
--            float bc = broadcast(vt, specialOp & 3);
-+            float bc = vuNormOperand(vt[(specialOp & 3) & 3u]);
-             for (int c = 0; c < 4; c++)
-                 result[c] = acc[c] + vs[c] * bc;
-             applyFmacDestAcc(result, dest);
-@@ -282,7 +282,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-         case 0x0E:
-         case 0x0F: // MSUBAbc
-         {
--            float bc = broadcast(vt, specialOp & 3);
-+            float bc = vuNormOperand(vt[(specialOp & 3) & 3u]);
-             for (int c = 0; c < 4; c++)
-                 result[c] = acc[c] - vs[c] * bc;
-             applyFmacDestAcc(result, dest);
-@@ -361,7 +361,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
-         case 0x1A:
-         case 0x1B: // MULAbc
-         {
--            float bc = broadcast(vt, specialOp & 3);
-+            float bc = vuNormOperand(vt[(specialOp & 3) & 3u]);
-             for (int c = 0; c < 4; c++)
-                 result[c] = vs[c] * bc;
-             applyFmacDestAcc(result, dest);
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl b/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
 new file mode 100644
 index 0000000000000000000000000000000000000000..11fe48500c554022390f68cb6fcf337fc8d9ec9b
@@ -5925,1327 +7118,136 @@ index 0000000000000000000000000000000000000000..11fe48500c554022390f68cb6fcf337f
 +    e.piM(Vu1Emit::kPcmpgtd, out, kR13, kPoolC252);                  // e > 252
 +    e.pi(Vu1Emit::kPor, out, t);
 +}
-diff --git a/ps2xRuntime/src/lib/ps2_vu1_async.h b/ps2xRuntime/src/lib/ps2_vu1_async.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..4f0c169094b0c43f4322b82b183456aa496cae8d
---- /dev/null
-+++ b/ps2xRuntime/src/lib/ps2_vu1_async.h
-@@ -0,0 +1,72 @@
-+#pragma once
-+// Asynchronous VIF1/VU1/GIF worker (default on, PS2X_VU1_THREAD=0 disables). Private runtime header: it is only
-+// included by runtime .cpp files, never by ps2_runtime.h or generated code.
-+#include <cstdint>
-+#include <functional>
-+
-+class PS2Memory;
-+
-+namespace ps2x_vu1async
-+{
-+    // Worker on unless PS2X_VU1_THREAD=0 (read once).
-+    bool enabled();
-+    // True on the worker thread itself.
-+    bool onWorkerThread();
-+    // EE thread: wait until every queued VIF1/GIF job has run, then publish completions.
-+    void drain(PS2Memory &mem, const char *reason);
-+    // Any thread except the worker: wait until the worker is idle (no completion publishing).
-+    void drainIfOffWorker(const char *reason);
-+    // EE thread: publish finished jobs (CHCR.STR clear, D_STAT, DMAC cause). True if any.
-+    bool applyCompletions(PS2Memory &mem);
-+    // Called (from the worker) after each finished job so the EE scheduler wakes up.
-+    void setNotify(std::function<void()> fn);
-+
-+    // EE-context plumbing for VU1 runs on the worker (set once by PS2Runtime):
-+    //  readFbrst():           EE thread, at kick: FBRST (DE1/TE1) of the current guest context.
-+    //  applyVpuStopBits(b):   EE thread, at completion: VPU_STAT bits 9/10 (VU1 D/T stop).
-+    void setContextHooks(std::function<uint32_t()> readFbrst, std::function<void(uint32_t)> applyVpuStopBits);
-+    uint32_t workerFbrst();                     // worker: FBRST snapshot of the running job
-+    void workerNoteVpuStopBits(uint32_t bits);  // worker: stop bits after an MSCAL/MSCNT
-+
-+    // ps2_memory.cpp internals (defined in ps2_vu1_async.inl).
-+    void takeTransfers(PS2Memory &mem);
-+    bool channelBusy(uint32_t channelBase);
-+    // CHCR read of a channel with a job in flight: returns true and the value to report
-+    // (STR still set), or drains first when PS2X_VU1_THREAD_DRAIN_ON_POLL=1 and returns false.
-+    bool chcrReadWhileBusy(PS2Memory &mem, uint32_t address, uint32_t &value);
-+
-+    // vk22 EE/VU1 overlap (PS2X_VU1_ASYNC, default on with the worker; 0 = the vk21 behaviour where every
-+    // EE sync point drains the worker). The EE sees the GS pipeline the way it would with an infinitely deep
-+    // VIF1/GIF FIFO: D1/D2 CHCR polls report idle once the transfer is queued (its data was copied at kick),
-+    // VIF1_STAT reads and an unchanged GIF_MODE write no longer drain, and GS CSR reads answer FINISH from a
-+    // virtual flag set when a queued PATH3 packet carries a FINISH write. CSR write-one-to-clear bits are
-+    // queued in order behind the GS work instead of draining. Anything that reads produced data (VU1 memory,
-+    // GS->host transfers, other GS privileged registers, VIF1 FIFO) still drains. The EE may run at most
-+    // PS2X_VU1_ASYNC_LAG vsyncs (default 2) ahead of the worker. Host time the EE spends blocked on the
-+    // worker is charged as EE cycles at the next scheduler checkpoint (PS2X_VU1_ASYNC_CHARGE=0 disables),
-+    // so guest time keeps pace with the host clock instead of falling behind during a drain.
-+    bool asyncOn();
-+    // EE thread, GS CSR read: true when answered without a drain (rawCsr = raw CSR value to report).
-+    bool privCsrRead(PS2Memory &mem, uint64_t &rawCsr);
-+    // EE thread, GS CSR write: true when handled without a drain. off = byte offset (0/4) for 32-bit
-+    // writes, full = 64-bit write.
-+    bool privCsrWrite(PS2Memory &mem, uint32_t off, uint64_t value, bool full);
-+    // EE scheduler thread, at VBlankStart: bounds how far the EE runs ahead of the worker.
-+    void onVsync(PS2Memory &mem);
-+
-+    // GS stage (default on with the worker; PS2X_GS_STAGE=0 disables): on the VU1 worker, GIF
-+    // arbiter submits/drains (GIF packet parsing + GS backend calls) are queued to a separate
-+    // "GSStage" thread in order instead of running inline; the worker waits for the stage at
-+    // the end of every job, so DMA completions are still published after their GS work.
-+    // Return false when the call must run directly (not on the worker, stage off).
-+    bool gsDeferSubmit(PS2Memory &mem, uint32_t pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl);
-+    bool gsDeferDrain(PS2Memory &mem);
-+}
-+
-+// Perf counters for [run:tick] (defined in ps2_memory.cpp).
-+namespace ps2x_perf
-+{
-+    // EE writes to GS DISPFB1/DISPFB2 (one per displayed game frame for sceGsSwapDBuff games).
-+    void noteDispfbWrite();
-+    uint64_t dispfbWrites();
-+}
-diff --git a/ps2xRuntime/src/lib/ps2_vu1_async.inl b/ps2xRuntime/src/lib/ps2_vu1_async.inl
-new file mode 100644
-index 0000000000000000000000000000000000000000..a2436d969d0bbbccb23130119f7c22194c5f1fc0
---- /dev/null
-+++ b/ps2xRuntime/src/lib/ps2_vu1_async.inl
-@@ -0,0 +1,1240 @@
-+// ps2_vu1_async.inl - asynchronous VIF1 + VU1 + GIF worker (default on; PS2X_VU1_THREAD=0 disables).
-+// Included at the end of ps2_memory.cpp (needs PS2Memory internals; no header change).
-+//
-+// When enabled, processPendingTransfers() no longer runs VIF1 (UNPACK/MPG/MSCAL -> VU1
-+// microprograms -> XGKICK) and PATH3 GIF DMA on the EE thread. It copies the transfer data
-+// (chain data is already gathered at kick time), queues one job per kick and returns. A
-+// single worker thread runs the jobs in kick order, so PATH3 vs PATH1/PATH2 GS order is the
-+// same as in synchronous mode. VIF0 stays synchronous on the EE thread.
-+//
-+// While a job is in flight its channel keeps CHCR.STR=1. When the worker finishes it posts
-+// an EE scheduler Dmac event; the EE thread then publishes the completion exactly like the
-+// synchronous path did (CHCR.STR clear, QWC=0, D_STAT CIS bit, DMAC cause -> handlers).
-+//
-+// EE accesses to state the worker owns drain the worker first: VU1 code/data memory,
-+// VIF1 registers / FIFO, GIF control, the runtime's direct GS paths (GS::writeRegister /
-+// processGIFPacket from a non-worker thread, native GIF chain shortcuts).
-+
-+#include <condition_variable>
-+#include <memory>
-+#include <deque>
-+#include <thread>
-+#include <pthread.h>
-+
-+extern std::atomic<uint64_t> g_ps2xVu1RunCycles;
-+// vk22: EE cycles owed for host time the EE thread spent blocked on the worker (PS2X_VU1_ASYNC);
-+// EeScheduler::checkpointDue accounts them (as idle-skipped cycles) at the next checkpoint.
-+std::atomic<uint64_t> g_ps2xVu1ChargeCycles{0};
-+std::atomic<uint64_t> g_ps2xVu1CatchCycles{0};
-+namespace ps2x_vu1async_dbg
-+{
-+    // vk22c debug: last CSR-related EE events (EE thread only): kind, value, job index, finished, guest pc
-+    struct Ev { char k; uint32_t v; uint64_t job, fin; };
-+    Ev g_ring[64]; unsigned g_ringN = 0;
-+    inline void ev(char k, uint32_t v, uint64_t job, uint64_t fin) { g_ring[g_ringN++ & 63u] = Ev{k, v, job, fin}; }
-+} // vk22b: catch-up cycles added by EeScheduler (stats)
-+thread_local bool g_ps2xEeHostThread = false;
-+void ps2xVu1WaitTick() noexcept;                   // vk22e: EeScheduler.cpp, repays owed EE cycles mid-wait
-+thread_local uint64_t g_ps2xVu1TickChargedNs = 0; // vk22e: blocked ns already charged by wait ticks  // vk22b: set by EeScheduler::checkpointDue (guest EE threads)
-+
-+namespace ps2x_vu1async
-+{
-+    bool asyncOn(); // vk22e
-+    namespace
-+    {
-+        struct Item
-+        {
-+            bool gif = false;
-+            std::vector<uint8_t> data;
-+            uint32_t src = 0, qwc = 0, chain = 0; // VIF1 desync trace
-+            uint32_t csrClear = 0;                // vk22: ordered GS CSR write-one-to-clear (no data)
-+        };
-+        struct Job
-+        {
-+            std::vector<Item> items;
-+            bool hadGif = false;
-+            bool hadVif1 = false;
-+            size_t bytes = 0;
-+            uint32_t fbrst = 0;
-+        };
-+        struct Completion
-+        {
-+            bool gif = false;
-+            bool vif1 = false;
-+            bool vpuSet = false;
-+            uint32_t vpuBits = 0;
-+        };
-+        struct State
-+        {
-+            std::mutex m;
-+            std::condition_variable workCv;
-+            std::condition_variable idleCv;
-+            std::deque<Job> queue;
-+            std::vector<Completion> done;
-+            uint64_t submitted = 0; // guarded by m
-+            uint64_t finished = 0;  // guarded by m
-+            std::atomic<uint64_t> finishedAtomic{0};
-+            std::atomic<uint64_t> submittedAtomic{0};
-+            PS2Memory *mem = nullptr;
-+            std::thread::id workerId{};
-+            bool started = false;
-+            std::function<void()> notify;
-+            // EE thread only
-+            uint64_t applied = 0;
-+            int busyGif = 0;
-+            int busyVif1 = 0;
-+            // stats
-+            std::atomic<uint64_t> workerBusyNs{0};
-+            std::atomic<uint64_t> drainWaitNs{0};
-+            std::atomic<uint64_t> drains{0};
-+            std::atomic<uint64_t> drainsWaited{0};
-+            std::atomic<uint64_t> jobs{0};
-+            std::atomic<uint64_t> bigJobs{0};
-+            std::atomic<uint64_t> jobBytes{0};
-+            std::atomic<uint64_t> busyPolls{0};
-+            std::atomic<uint64_t> eeSpinNs{0}; // EE time from the first busy CHCR poll until it reads not-busy
-+            std::atomic<uint64_t> inlineGif{0};
-+            // vk22 async mode (EE thread only unless atomic)
-+            bool virtFinish = false;            // EE-visible CSR.FINISH while jobs are in flight
-+            uint64_t finClearJob = 0;           // job number of the last queued FINISH clear
-+            uint64_t vsyncSub[8] = {};          // submitted count at the last 8 vsyncs
-+            uint64_t vsyncN = 0;
-+            std::atomic<uint64_t> virtPolls{0}; // CHCR polls answered idle while a job was in flight
-+            std::atomic<uint64_t> virtCsr{0};   // CSR reads answered without a drain
-+            std::atomic<uint64_t> csrOps{0};    // queued CSR clears
-+            std::atomic<uint64_t> finScan{0};   // PATH3 jobs with a FINISH write
-+            std::atomic<uint64_t> lagWaits{0};
-+            std::atomic<uint64_t> lagWaitNs{0};
-+            std::atomic<uint64_t> chargedNs{0};
-+            std::atomic<uint64_t> rescues{0};
-+            std::mutex reasonMutex;
-+            std::unordered_map<std::string, uint64_t> waitReasons;
-+            std::unordered_map<std::string, uint64_t> traceKeys; // EE thread only
-+            std::chrono::steady_clock::time_point lastStats = std::chrono::steady_clock::now();
-+        };
-+
-+        thread_local bool tlsIsWorker = false;
-+        thread_local uint32_t tlsJobFbrst = 0;
-+        thread_local bool tlsVpuSet = false;
-+        thread_local uint32_t tlsVpuBits = 0;
-+        std::function<uint32_t()> g_readFbrst;
-+        std::function<void(uint32_t)> g_applyVpuStopBits;
-+
-+        State &st()
-+        {
-+            static State *s = new State(); // never destroyed: the worker is detached
-+            return *s;
-+        }
-+
-+        bool statsOn()
-+        {
-+            static const bool on = []() { const char *e = std::getenv("PS2X_VU1_THREAD_STATS"); return e && e[0] == '1'; }();
-+            return on;
-+        }
-+
-+        bool traceOn()
-+        {
-+            static const bool on = []() { const char *e = std::getenv("PS2X_VU1_THREAD_TRACE"); return e && e[0] == '1'; }();
-+            return on;
-+        }
-+
-+        bool drainOnPoll()
-+        {
-+            static const bool on = []() { const char *e = std::getenv("PS2X_VU1_THREAD_DRAIN_ON_POLL"); return e && e[0] == '1'; }();
-+            return on;
-+        }
-+
-+        uint64_t nowNs()
-+        {
-+            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-+                                             std::chrono::steady_clock::now().time_since_epoch())
-+                                             .count());
-+        }
-+
-+        // ---- GS stage ------------------------------------------------------------------------
-+        thread_local bool tlsIsGsStage = false;
-+        // Ops are batched on the worker (PS2X_GS_STAGE_BATCH=<ops>, default 32; 1 = one op per
-+        // hand-off) into one byte arena per batch; batches are recycled through a pool.
-+        // PS2X_GS_STAGE_PIPE (default on, 0 = wait at job end): the job's completion is posted by
-+        // the stage right after the job's last GS op, so the worker can start the next job while
-+        // the stage finishes this one. EE-visible order is unchanged: a job still completes only
-+        // after all of its GS work, and completions stay in job order (one FIFO).
-+        enum class GsOpKind : uint8_t
-+        {
-+            Submit,
-+            Drain,
-+            Complete,
-+            CsrClear // vk22: path = CSR write-one-to-clear bits
-+        };
-+        struct GsOpHdr
-+        {
-+            GsOpKind kind = GsOpKind::Submit;
-+            bool hl = false;
-+            uint32_t path = 0;
-+            uint32_t offset = 0;
-+            uint32_t size = 0;
-+            Completion completion{};
-+        };
-+        struct GsBatch
-+        {
-+            std::vector<GsOpHdr> ops;
-+            std::vector<uint8_t> bytes;
-+        };
-+        struct GsStage
-+        {
-+            std::mutex m;
-+            std::condition_variable workCv;
-+            std::condition_variable doneCv;
-+            std::deque<std::unique_ptr<GsBatch>> queue;
-+            std::vector<std::unique_ptr<GsBatch>> pool;
-+            uint64_t pushed = 0; // ops, guarded by m
-+            uint64_t done = 0;   // ops, guarded by m
-+            PS2Memory *mem = nullptr;
-+            bool started = false;
-+            std::atomic<uint64_t> busyNs{0};
-+            std::atomic<uint64_t> waitNs{0};
-+            std::atomic<uint64_t> ops{0};
-+            std::atomic<uint64_t> batches{0};
-+        };
-+        GsStage &gsStage()
-+        {
-+            static GsStage *g = new GsStage(); // never destroyed: the thread is detached
-+            return *g;
-+        }
-+        bool gsStageOn();
-+        bool gsStagePipe()
-+        {
-+            static const bool on = []() { const char *e = std::getenv("PS2X_GS_STAGE_PIPE"); return !(e && e[0] == '0'); }();
-+            return on;
-+        }
-+        size_t gsStageBatchOps()
-+        {
-+            static const size_t n = []() -> size_t {
-+                const char *e = std::getenv("PS2X_GS_STAGE_BATCH");
-+                const long v = e ? std::atol(e) : 0;
-+                return v > 0 ? static_cast<size_t>(v) : 32u;
-+            }();
-+            return n;
-+        }
-+        thread_local std::unique_ptr<GsBatch> tlsGsBatch; // worker only
-+
-+        void postCompletion(const Completion &c)
-+        {
-+            State &s = st();
-+            std::function<void()> notify;
-+            {
-+                std::lock_guard<std::mutex> lk(s.m);
-+                s.done.push_back(c);
-+                ++s.finished;
-+                s.finishedAtomic.store(s.finished, std::memory_order_release);
-+                notify = s.notify;
-+            }
-+            s.idleCv.notify_all();
-+            if (notify)
-+                notify();
-+        }
-+
-+        void gsStageMain()
-+        {
-+            GsStage &g = gsStage();
-+            tlsIsWorker = true; // GS code run here must not drain the worker (it waits for us)
-+            tlsIsGsStage = true;
-+            pthread_setname_np(pthread_self(), "GSStage");
-+            std::vector<std::unique_ptr<GsBatch>> work;
-+            for (;;)
-+            {
-+                PS2Memory *mem = nullptr;
-+                {
-+                    std::unique_lock<std::mutex> lk(g.m);
-+                    g.workCv.wait(lk, [&]() { return !g.queue.empty(); });
-+                    work.clear();
-+                    while (!g.queue.empty())
-+                    {
-+                        work.push_back(std::move(g.queue.front()));
-+                        g.queue.pop_front();
-+                    }
-+                    mem = g.mem;
-+                }
-+                for (auto &batch : work)
-+                {
-+                    const uint64_t t0 = nowNs();
-+                    for (const GsOpHdr &op : batch->ops)
-+                    {
-+                        if (op.kind == GsOpKind::Complete)
-+                        {
-+                            postCompletion(op.completion);
-+                            continue;
-+                        }
-+                        if (op.kind == GsOpKind::CsrClear)
-+                        {
-+                            if (mem)
-+                                mem->gs().csr.fetch_and(~static_cast<uint64_t>(op.path), std::memory_order_acq_rel);
-+                            continue;
-+                        }
-+                        try
-+                        {
-+                            if (!mem || !mem->m_gifArbiter)
-+                                continue;
-+                            if (op.kind == GsOpKind::Drain)
-+                                mem->m_gifArbiter->drain();
-+                            else
-+                                mem->m_gifArbiter->submit(static_cast<GifPathId>(op.path), batch->bytes.data() + op.offset, op.size, op.hl);
-+                        }
-+                        catch (const std::exception &e)
-+                        {
-+                            std::fprintf(stderr, "[gsstage] op threw: %s\n", e.what());
-+                        }
-+                    }
-+                    g.busyNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
-+                    const size_t n = batch->ops.size();
-+                    batch->ops.clear();
-+                    batch->bytes.clear();
-+                    {
-+                        std::lock_guard<std::mutex> lk(g.m);
-+                        g.done += n;
-+                        if (g.pool.size() < 64u)
-+                            g.pool.push_back(std::move(batch));
-+                    }
-+                    g.doneCv.notify_all();
-+                }
-+            }
-+        }
-+
-+        // Worker: hand the current batch to the stage.
-+        void gsStageFlush(PS2Memory &mem)
-+        {
-+            if (!tlsGsBatch || tlsGsBatch->ops.empty())
-+                return;
-+            GsStage &g = gsStage();
-+            bool wake = false;
-+            const size_t n = tlsGsBatch->ops.size();
-+            {
-+                std::lock_guard<std::mutex> lk(g.m);
-+                if (!g.started)
-+                {
-+                    g.started = true;
-+                    std::thread(gsStageMain).detach();
-+                    std::fprintf(stderr, "[gsstage] GS stage thread started (PS2X_GS_STAGE=0 disables)\n");
-+                }
-+                g.mem = &mem;
-+                wake = g.queue.empty();
-+                g.queue.push_back(std::move(tlsGsBatch));
-+                g.pushed += n;
-+                if (!g.pool.empty())
-+                {
-+                    tlsGsBatch = std::move(g.pool.back());
-+                    g.pool.pop_back();
-+                }
-+            }
-+            g.ops.fetch_add(n, std::memory_order_relaxed);
-+            g.batches.fetch_add(1, std::memory_order_relaxed);
-+            if (wake)
-+                g.workCv.notify_one();
-+        }
-+
-+        // Worker: append one op to the current batch (data copied into the batch arena).
-+        void gsStageAppend(PS2Memory &mem, GsOpKind kind, uint32_t path, const uint8_t *data, uint32_t size, bool hl,
-+                           const Completion *completion = nullptr)
-+        {
-+            if (!tlsGsBatch)
-+            {
-+                tlsGsBatch = std::make_unique<GsBatch>();
-+                tlsGsBatch->bytes.reserve(256u * 1024u);
-+            }
-+            GsBatch &b = *tlsGsBatch;
-+            GsOpHdr h;
-+            h.kind = kind;
-+            h.hl = hl;
-+            h.path = path;
-+            h.offset = static_cast<uint32_t>(b.bytes.size());
-+            h.size = size;
-+            if (completion)
-+                h.completion = *completion;
-+            if (data && size)
-+                b.bytes.insert(b.bytes.end(), data, data + size);
-+            b.ops.push_back(h);
-+            if (kind == GsOpKind::Complete || b.ops.size() >= gsStageBatchOps() || b.bytes.size() >= 256u * 1024u)
-+                gsStageFlush(mem);
-+        }
-+
-+        // Worker: wait until the GS stage has run every op queued so far.
-+        void gsStageWait(PS2Memory &mem)
-+        {
-+            gsStageFlush(mem);
-+            GsStage &g = gsStage();
-+            const uint64_t t0 = nowNs();
-+            std::unique_lock<std::mutex> lk(g.m);
-+            if (g.done >= g.pushed)
-+                return;
-+            g.doneCv.wait(lk, [&]() { return g.done >= g.pushed; });
-+            lk.unlock();
-+            g.waitNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
-+        }
-+
-+        void runJobItems(PS2Memory *mem, const Job &job)
-+        {
-+            for (const Item &it : job.items)
-+            {
-+                if (it.csrClear)
-+                {
-+                    // vk22: CSR W1C bits written by the EE after the GS work queued before them.
-+                    if (tlsIsWorker && !tlsIsGsStage && gsStageOn())
-+                        gsStageAppend(*mem, GsOpKind::CsrClear, it.csrClear, nullptr, 0u, false);
-+                    else
-+                        mem->gs().csr.fetch_and(~static_cast<uint64_t>(it.csrClear), std::memory_order_acq_rel);
-+                    continue;
-+                }
-+                if (it.data.empty())
-+                    continue;
-+                if (it.gif)
-+                {
-+                    mem->m_seenGifCopy = true;
-+                    mem->m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-+                    mem->submitGifPacket(GifPathId::Path3, it.data.data(), static_cast<uint32_t>(it.data.size()), false);
-+                }
-+                else
-+                {
-+                    ps2xVif1NoteTransfer(it.src, it.qwc, it.chain);
-+                    mem->processVIF1Data(it.data.data(), static_cast<uint32_t>(it.data.size()));
-+                }
-+            }
-+            if (mem->m_gifArbiter && !gsDeferDrain(*mem))
-+                mem->m_gifArbiter->drain();
-+            if (tlsIsWorker && gsStageOn() && !gsStagePipe())
-+                gsStageWait(*mem);
-+        }
-+
-+        void workerMain()
-+        {
-+            State &s = st();
-+            tlsIsWorker = true;
-+            pthread_setname_np(pthread_self(), "VU1Worker");
-+            for (;;)
-+            {
-+                Job job;
-+                PS2Memory *mem = nullptr;
-+                {
-+                    std::unique_lock<std::mutex> lk(s.m);
-+                    s.workCv.wait(lk, [&]() { return !s.queue.empty(); });
-+                    job = std::move(s.queue.front());
-+                    s.queue.pop_front();
-+                    mem = s.mem;
-+                }
-+                const uint64_t t0 = nowNs();
-+                if (mem)
-+                {
-+                    try
-+                    {
-+                        tlsJobFbrst = job.fbrst;
-+                        tlsVpuSet = false;
-+                        runJobItems(mem, job);
-+                    }
-+                    catch (const std::exception &e)
-+                    {
-+                        std::fprintf(stderr, "[vu1thread] job threw: %s\n", e.what());
-+                    }
-+                }
-+                s.workerBusyNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
-+                const Completion completion{job.hadGif, job.hadVif1, tlsVpuSet, tlsVpuBits};
-+                if (mem && gsStageOn() && gsStagePipe())
-+                    gsStageAppend(*mem, GsOpKind::Complete, 0u, nullptr, 0u, false, &completion);
-+                else
-+                    postCompletion(completion);
-+            }
-+        }
-+
-+        void ensureStarted()
-+        {
-+            State &s = st();
-+            std::lock_guard<std::mutex> lk(s.m);
-+            if (s.started)
-+                return;
-+            s.started = true;
-+            std::thread t(workerMain);
-+            s.workerId = t.get_id();
-+            t.detach();
-+            std::fprintf(stderr, "[vu1thread] VIF1/VU1/GIF worker thread started (PS2X_VU1_THREAD=0 disables)\n");
-+        }
-+
-+        void completeChannel(PS2Memory &mem, uint32_t channelBit, uint32_t channelBase)
-+        {
-+            static constexpr uint32_t D_STAT = 0x1000E010u;
-+            uint32_t dstat = mem.m_ioRegisters.count(D_STAT) ? mem.m_ioRegisters[D_STAT] : 0u;
-+            dstat |= (1u << channelBit);
-+            const uint32_t status = dstat & 0x3FFu;
-+            const uint32_t mask = (dstat >> 16) & 0x3FFu;
-+            if ((status & mask) != 0u)
-+                dstat |= (1u << 31);
-+            else
-+                dstat &= ~(1u << 31);
-+            mem.m_ioRegisters[D_STAT] = dstat;
-+            mem.queueCompletedDmacCause(channelBit);
-+            mem.m_ioRegisters[channelBase + 0x00] &= ~0x100u;
-+            // vk22g: do not zero QWC if this channel was kicked again while the old transfer
-+            // was still in flight. applyCompletions already restores STR when busy>0, but a
-+            // stomped QWC makes the next 0x153C00 / 0x114710 start see qwc==0 and drop the kick
-+            // (missing F in the rescue ring, then a FINISH poll hang).
-+            const bool stillBusy = (channelBase == 0x1000A000u) ? (st().busyGif > 0)
-+                                  : (channelBase == 0x10009000u) ? (st().busyVif1 > 0)
-+                                  : false;
-+            if (!stillBusy)
-+                mem.m_ioRegisters[channelBase + 0x20] = 0;
-+        }
-+
-+        void maybeStats()
-+        {
-+            State &s = st();
-+            if (!statsOn())
-+                return;
-+            const auto now = std::chrono::steady_clock::now();
-+            const double span = std::chrono::duration<double>(now - s.lastStats).count();
-+            if (span < 5.0)
-+                return;
-+            s.lastStats = now;
-+            std::string reasons;
-+            {
-+                std::lock_guard<std::mutex> lk(s.reasonMutex);
-+                for (auto &kv : s.waitReasons)
-+                    reasons += " " + kv.first + "=" + std::to_string(kv.second);
-+                s.waitReasons.clear();
-+            }
-+            const uint64_t busyNsSnap = s.workerBusyNs.exchange(0);
-+            std::fprintf(stderr,
-+                         "[vu1thread:stats] jobs=%llu (big %llu, %.1f MB) worker busy %.0f%% VU1 %.1f Mcyc/busy-s | EE drains=%llu waited=%llu (%.0f ms) busyPolls=%llu spin %.0f ms inlineGif=%llu |%s\n",
-+                         (unsigned long long)s.jobs.exchange(0), (unsigned long long)s.bigJobs.exchange(0),
-+                         s.jobBytes.exchange(0) / 1048576.0, 100.0 * (busyNsSnap / 1e9) / span,
-+                         busyNsSnap ? (g_ps2xVu1RunCycles.exchange(0) * 1e3 / double(busyNsSnap)) : 0.0,
-+                         (unsigned long long)s.drains.exchange(0), (unsigned long long)s.drainsWaited.exchange(0),
-+                         s.drainWaitNs.exchange(0) / 1e6, (unsigned long long)s.busyPolls.exchange(0), s.eeSpinNs.exchange(0) / 1e6, (unsigned long long)s.inlineGif.exchange(0), reasons.c_str());
-+            if (asyncOn())
-+                std::fprintf(stderr, "[vu1async:stats] virtual polls=%llu csr=%llu csr-clears=%llu finish-scans=%llu | lag waits=%llu (%.0f ms) | charged %.0f ms catch-up %.0f ms\n",
-+                             (unsigned long long)s.virtPolls.exchange(0), (unsigned long long)s.virtCsr.exchange(0),
-+                             (unsigned long long)s.csrOps.exchange(0), (unsigned long long)s.finScan.exchange(0),
-+                             (unsigned long long)s.lagWaits.exchange(0), s.lagWaitNs.exchange(0) / 1e6, s.chargedNs.exchange(0) / 1e6,
-+                             g_ps2xVu1CatchCycles.exchange(0) / 294912.0);
-+            if (gsStageOn())
-+                std::fprintf(stderr, "[vu1thread:stats] GS stage busy %.0f%%, worker waited %.0f ms for it, %llu ops in %llu batches\n",
-+                             100.0 * (gsStage().busyNs.exchange(0) / 1e9) / span, gsStage().waitNs.exchange(0) / 1e6,
-+                             (unsigned long long)gsStage().ops.exchange(0), (unsigned long long)gsStage().batches.exchange(0));
-+            if (traceOn() && !s.traceKeys.empty())
-+            {
-+                std::vector<std::pair<uint64_t, std::string>> v;
-+                for (auto &kv : s.traceKeys)
-+                    v.emplace_back(kv.second, kv.first);
-+                std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.first > b.first; });
-+                for (size_t i = 0; i < v.size() && i < 8; ++i)
-+                    std::fprintf(stderr, "[vu1thread:trace] %8llu x %s\n", (unsigned long long)v[i].first, v[i].second.c_str());
-+                s.traceKeys.clear();
-+            }
-+        }
-+
-+        void chargeBlocked(uint64_t ns, bool fromTick = false); // vk22e: forward decls for waitReport
-+        bool chargeOn();
-+        // vk22b: idleCv wait that reports a stall (state dump) every 2 s instead of blocking silently.
-+        template <class Pred>
-+        void waitReport(std::unique_lock<std::mutex> &lk, Pred pred, const char *what, uint64_t target)
-+        {
-+            State &s = st();
-+            unsigned n = 0;
-+            // vk22e: on a guest EE thread, wake every PS2X_VU1_ASYNC_TICK_MS (default 2, 0 = off) and repay the
-+            // blocked time as EE cycles right away, so the IOP (and SPU2 audio) keeps producing during long waits
-+            // instead of in one burst after them (gaps near the 85 ms audio ring target gave stutter/warble).
-+            static const int s_tickMs = []() { const char *e = std::getenv("PS2X_VU1_ASYNC_TICK_MS"); const int v = e ? std::atoi(e) : 2; return v < 0 ? 0 : v; }();
-+            if (s_tickMs > 0 && g_ps2xEeHostThread && asyncOn() && chargeOn())
-+            {
-+                uint64_t last = nowNs(), sinceReport = 0;
-+                while (!s.idleCv.wait_for(lk, std::chrono::milliseconds(s_tickMs), pred))
-+                {
-+                    const uint64_t now = nowNs(), slice = now - last;
-+                    last = now;
-+                    g_ps2xVu1TickChargedNs += slice;
-+                    chargeBlocked(slice, true);
-+                    lk.unlock();
-+                    ps2xVu1WaitTick();
-+                    lk.lock();
-+                    sinceReport += slice;
-+                    if (sinceReport >= 2000000000ull)
-+                    {
-+                        sinceReport = 0;
-+                        ++n;
-+                        std::fprintf(stderr, "[vu1async:stall] EE waited %us in %s: target=%llu finished=%llu submitted=%llu queue=%zu done=%zu busyVif1=%d busyGif=%d\n",
-+                                     n * 2u, what, (unsigned long long)target, (unsigned long long)s.finished,
-+                                     (unsigned long long)s.submitted, s.queue.size(), s.done.size(), (int)s.busyVif1, (int)s.busyGif);
-+                    }
-+                }
-+                return;
-+            }
-+            while (!s.idleCv.wait_for(lk, std::chrono::seconds(2), pred))
-+            {
-+                ++n;
-+                std::fprintf(stderr, "[vu1async:stall] EE waited %us in %s: target=%llu finished=%llu submitted=%llu queue=%zu done=%zu busyVif1=%d busyGif=%d\n",
-+                             n * 2u, what, (unsigned long long)target, (unsigned long long)s.finished,
-+                             (unsigned long long)s.submitted, s.queue.size(), s.done.size(), (int)s.busyVif1, (int)s.busyGif);
-+            }
-+        }
-+
-+        // Wait (any thread) until the worker has run everything submitted before this call.
-+        // Snapshot semantics: a thread that is not the submitter must not wait for "idle",
-+        // because the EE may keep the queue non-empty forever.
-+        uint64_t waitIdle(const char *reason)
-+        {
-+            State &s = st();
-+            const uint64_t target = s.submittedAtomic.load(std::memory_order_acquire);
-+            if (s.finishedAtomic.load(std::memory_order_acquire) >= target)
-+                return 0u;
-+            const uint64_t t0 = nowNs();
-+            {
-+                std::unique_lock<std::mutex> lk(s.m);
-+                waitReport(lk, [&]() { return s.finished >= target; }, reason ? reason : "drain", target);
-+            }
-+            const uint64_t waited = nowNs() - t0;
-+            s.drainWaitNs.fetch_add(waited, std::memory_order_relaxed);
-+            s.drainsWaited.fetch_add(1, std::memory_order_relaxed);
-+            if (statsOn() && reason)
-+            {
-+                std::lock_guard<std::mutex> lk(s.reasonMutex);
-+                ++s.waitReasons[reason];
-+            }
-+            return waited;
-+        }
-+
-+        // vk22: owe the EE the host time it spent blocked (EE thread only).
-+        void chargeBlocked(uint64_t ns, bool fromTick);
-+
-+        std::vector<uint8_t> gatherLinear(PS2Memory &mem, uint32_t srcAddr, uint32_t qwc, bool fromScratchpad)
-+        {
-+            std::vector<uint8_t> out;
-+            if (qwc == 0)
-+                return out;
-+            uint32_t srcPhys = 0;
-+            try
-+            {
-+                srcPhys = mem.translateAddress(srcAddr);
-+            }
-+            catch (const std::exception &)
-+            {
-+                return out;
-+            }
-+            const uint64_t bytes64 = static_cast<uint64_t>(qwc) * 16ull;
-+            uint32_t bytesLeft = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
-+            const uint8_t *base = fromScratchpad ? mem.m_scratchpad : mem.m_rdram;
-+            const uint32_t size = fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
-+            out.reserve(bytesLeft);
-+            while (bytesLeft > 0)
-+            {
-+                if (srcPhys >= size)
-+                    srcPhys = 0;
-+                uint32_t chunk = bytesLeft;
-+                if (srcPhys + chunk > size)
-+                    chunk = size - srcPhys;
-+                if (chunk == 0)
-+                    break;
-+                out.insert(out.end(), base + srcPhys, base + srcPhys + chunk);
-+                bytesLeft -= chunk;
-+                srcPhys += chunk;
-+            }
-+            return out;
-+        }
-+    } // namespace
-+
-+    bool enabled()
-+    {
-+        static const bool on = []() {
-+            // Default on (stable + faster in the ship-deck scene, 2026-11-17). PS2X_VU1_THREAD=0
-+            // restores the old fully synchronous VIF1/VU1/GIF path on the EE thread.
-+            const char *e = std::getenv("PS2X_VU1_THREAD");
-+            return !(e && e[0] == '0');
-+        }();
-+        return on;
-+    }
-+
-+    bool onWorkerThread()
-+    {
-+        return tlsIsWorker;
-+    }
-+
-+    namespace
-+    {
-+        bool gsStageOn()
-+        {
-+            static const bool on = []() {
-+                const char *e = std::getenv("PS2X_GS_STAGE");
-+                return !(e && e[0] == '0');
-+            }();
-+            return on && enabled();
-+        }
-+    }
-+
-+    bool asyncOn()
-+    {
-+        static const bool on = []() {
-+            const char *e = std::getenv("PS2X_VU1_ASYNC");
-+            const bool v = !(e && e[0] == '0');
-+            if (v && enabled())
-+                std::fprintf(stderr, "[vu1async] EE/VU1 overlap on (PS2X_VU1_ASYNC=0 disables)\n");
-+            return v;
-+        }();
-+        return on && enabled();
-+    }
-+
-+    namespace
-+    {
-+        bool chargeOn()
-+        {
-+            static const bool on = []() { const char *e = std::getenv("PS2X_VU1_ASYNC_CHARGE"); return !(e && e[0] == '0'); }();
-+            return on;
-+        }
-+
-+        void chargeBlocked(uint64_t ns, bool fromTick)
-+        {
-+            if (!fromTick)
-+            {
-+                // vk22e: the part of this wait that the ticks already charged
-+                const uint64_t done = std::min(ns, g_ps2xVu1TickChargedNs);
-+                g_ps2xVu1TickChargedNs = 0;
-+                ns -= done;
-+            }
-+            if (!ns || !asyncOn() || !chargeOn())
-+                return;
-+            st().chargedNs.fetch_add(ns, std::memory_order_relaxed);
-+            // 294.912 MHz EE clock
-+            g_ps2xVu1ChargeCycles.fetch_add(ns * 294912ull / 1000000ull, std::memory_order_relaxed);
-+        }
-+
-+        // Does a PATH3 packet contain a FINISH (0x61) register write? PACKED A+D and REGLIST are scanned,
-+        // IMAGE data is skipped. Stops at the end of the data.
-+        bool gifHasFinish(const std::vector<uint8_t> &d)
-+        {
-+            size_t p = 0;
-+            const size_t n = d.size() & ~size_t(15);
-+            while (p + 16 <= n)
-+            {
-+                uint64_t lo, hi;
-+                std::memcpy(&lo, d.data() + p, 8);
-+                std::memcpy(&hi, d.data() + p + 8, 8);
-+                p += 16;
-+                const uint32_t nloop = static_cast<uint32_t>(lo & 0x7FFFu);
-+                const uint32_t flg = static_cast<uint32_t>((lo >> 58) & 3u);
-+                uint32_t nreg = static_cast<uint32_t>((lo >> 60) & 0xFu);
-+                if (nreg == 0)
-+                    nreg = 16;
-+                if (flg == 0u) // PACKED
-+                {
-+                    for (uint32_t l = 0; l < nloop && p + 16 <= n; ++l)
-+                        for (uint32_t r = 0; r < nreg && p + 16 <= n; ++r, p += 16)
-+                            if (((hi >> (r * 4u)) & 0xFu) == 0xEu && d[p + 8] == 0x61u)
-+                                return true;
-+                }
-+                else if (flg == 1u) // REGLIST: 64-bit words, padded to a qword
-+                {
-+                    const uint64_t words = static_cast<uint64_t>(nloop) * nreg;
-+                    p += static_cast<size_t>(((words + 1u) / 2u) * 16u);
-+                }
-+                else // IMAGE
-+                    p += static_cast<size_t>(nloop) * 16u;
-+            }
-+            return false;
-+        }
-+
-+        // EE thread: queue a job (kick order).
-+        void enqueueJob(PS2Memory &mem, Job &&job)
-+        {
-+            State &s = st();
-+            {
-+                std::lock_guard<std::mutex> lk(s.m);
-+                s.mem = &mem;
-+                s.queue.push_back(std::move(job));
-+                ++s.submitted;
-+                s.submittedAtomic.store(s.submitted, std::memory_order_release);
-+            }
-+            s.workCv.notify_one();
-+        }
-+
-+        uint64_t inFlight()
-+        {
-+            State &s = st();
-+            return s.submittedAtomic.load(std::memory_order_relaxed) - s.finishedAtomic.load(std::memory_order_acquire);
-+        }
-+    }
-+
-+    namespace
-+    {
-+        // vk22c debug: a CSR poll streak that never sees FINISH (the game's FINISH wait at 0x16c410 hung once).
-+        std::string ringText()
-+        {
-+            std::string r;
-+            char b[64];
-+            for (unsigned i = 0; i < 24u && i < ps2x_vu1async_dbg::g_ringN; ++i)
-+            {
-+                const auto &e = ps2x_vu1async_dbg::g_ring[(ps2x_vu1async_dbg::g_ringN - 1u - i) & 63u];
-+                std::snprintf(b, sizeof(b), " %c%x@%llu/%llu", e.k, e.v, (unsigned long long)e.job, (unsigned long long)e.fin);
-+                r += b;
-+            }
-+            return r;
-+        }
-+
-+        // vk22d: FINISH-wait rescue. The worker and GS stage are idle (everything the EE queued has run), the EE keeps
-+        // polling CSR without FINISH and has queued no new work for PS2X_VU1_ASYNC_RESCUE_MS (default 250, 0 = off):
-+        // nothing can ever raise FINISH, so the game is hung (seen once at sea: 0x16c410 FINISH poll, FINISH erased by a
-+        // W1C clear ordered after it). Raise FINISH, which is true anyway (the GS has finished all work). A spurious
-+        // FINISH is harmless here: every game sync routine clears CSR.FINISH before kicking its FINISH packet.
-+        bool rescueFinish(uint64_t raw)
-+        {
-+            static const uint64_t s_ms = []() -> uint64_t { const char *e = std::getenv("PS2X_VU1_ASYNC_RESCUE_MS"); return e ? std::strtoull(e, nullptr, 10) : 250u; }();
-+            static thread_local uint64_t t0 = 0, sub0 = ~0ull, polls = 0;
-+            static std::atomic<uint32_t> s_logged{0};
-+            if (!s_ms)
-+                return false;
-+            State &s = st();
-+            const uint64_t sub = s.submittedAtomic.load(std::memory_order_relaxed) + s.inlineGif.load(std::memory_order_relaxed); // any new GS work
-+            const uint64_t now = nowNs();
-+            if (sub != sub0 || (raw & 0x2ull)) { sub0 = sub; t0 = now; polls = 0; return false; }
-+            if (++polls < 4096u || now - t0 < s_ms * 1000000ull)
-+                return false;
-+            t0 = now; polls = 0;
-+            s.rescues.fetch_add(1, std::memory_order_relaxed);
-+            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 20u)
-+                std::fprintf(stderr, "[vu1async] FINISH rescue: EE polled CSR %llu ms with the GS idle and no FINISH (raw=%llx); recent:%s\n",
-+                             (unsigned long long)s_ms, (unsigned long long)raw, ringText().c_str());
-+            return true;
-+        }
-+
-+        void noteCsrPoll(bool fin, bool idle, uint64_t raw)
-+        {
-+            static thread_local uint64_t streak = 0, t0 = 0, lastDump = 0;
-+            if (fin) { streak = 0; return; }
-+            if (++streak == 1u) { t0 = nowNs(); return; }
-+            if ((streak & 0xFFFFu) != 0u)
-+                return;
-+            const uint64_t now = nowNs();
-+            if (now - t0 < 2000000000ull || now - lastDump < 2000000000ull)
-+                return;
-+            lastDump = now;
-+            State &s = st();
-+            GsStage &g = gsStage();
-+            uint64_t gp = 0, gd = 0; size_t gq = 0;
-+            { std::lock_guard<std::mutex> lk(g.m); gp = g.pushed; gd = g.done; gq = g.queue.size(); }
-+            {
-+                std::string r;
-+                char b[64];
-+                for (unsigned i = 0; i < 24u && i < ps2x_vu1async_dbg::g_ringN; ++i)
-+                {
-+                    const auto &e = ps2x_vu1async_dbg::g_ring[(ps2x_vu1async_dbg::g_ringN - 1u - i) & 63u];
-+                    std::snprintf(b, sizeof(b), " %c%x@%llu/%llu", e.k, e.v, (unsigned long long)e.job, (unsigned long long)e.fin);
-+                    r += b;
-+                }
-+                std::fprintf(stderr, "[vu1async:finwait] recent (newest first; W=csr write, Q=queued clear, F=finish scan, I=inline gif, V=idle read):%s\n", r.c_str());
-+            }
-+            std::fprintf(stderr, "[vu1async:finwait] %llu polls / %.1fs without FINISH: idle=%d raw=%llx virt=%d finClearJob=%llu submitted=%llu finished=%llu applied=%llu stage pushed=%llu done=%llu q=%zu inlineGif=%llu\n",
-+                         (unsigned long long)streak, (now - t0) / 1e9, (int)idle, (unsigned long long)raw, (int)s.virtFinish,
-+                         (unsigned long long)s.finClearJob, (unsigned long long)s.submittedAtomic.load(), (unsigned long long)s.finishedAtomic.load(),
-+                         (unsigned long long)s.applied, (unsigned long long)gp, (unsigned long long)gd, gq, (unsigned long long)s.inlineGif.load());
-+        }
-+    }
-+
-+    bool privCsrRead(PS2Memory &mem, uint64_t &rawCsr)
-+    {
-+        if (!asyncOn() || onWorkerThread())
-+            return false;
-+        State &s = st();
-+        if (inFlight() == 0u)
-+        {
-+            // Worker idle: the real register is current (a queued FINISH has run, queued clears too).
-+            applyCompletions(mem);
-+            uint64_t raw = mem.gs().csr.load(std::memory_order_acquire);
-+            if (rescueFinish(raw))
-+            {
-+                mem.gs().csr.fetch_or(0x2ull, std::memory_order_acq_rel);
-+                raw |= 0x2ull;
-+            }
-+            s.virtFinish = (raw & 0x2ull) != 0u;
-+            {
-+                static uint64_t s_lastIdleRaw = ~0ull;
-+                if ((raw & 0x3ull) != s_lastIdleRaw)
-+                {
-+                    s_lastIdleRaw = raw & 0x3ull;
-+                    ps2x_vu1async_dbg::ev('V', static_cast<uint32_t>(raw & 0x3ull), s.submittedAtomic.load(), s.finishedAtomic.load());
-+                }
-+            }
-+            noteCsrPoll(s.virtFinish, true, raw);
-+            return false;
-+        }
-+        const uint64_t raw = mem.gs().csr.load(std::memory_order_acquire);
-+        // A real FINISH (e.g. from a GIF packet run inline) counts unless the EE cleared it since and that
-+        // clear is still queued.
-+        const bool clearPending = s.finishedAtomic.load(std::memory_order_acquire) < s.finClearJob;
-+        const bool fin = s.virtFinish || ((raw & 0x2ull) != 0u && !clearPending);
-+        rawCsr = (raw & ~0x2ull) | (fin ? 0x2ull : 0u);
-+        s.virtCsr.fetch_add(1, std::memory_order_relaxed);
-+        noteCsrPoll(fin, false, raw);
-+        return true;
-+    }
-+
-+    bool privCsrWrite(PS2Memory &mem, uint32_t off, uint64_t value, bool full)
-+    {
-+        if (!asyncOn() || onWorkerThread())
-+            return false;
-+        State &s = st();
-+        const uint32_t low = full ? static_cast<uint32_t>(value) : (off == 0u ? static_cast<uint32_t>(value) : 0u);
-+        ps2x_vu1async_dbg::ev('W', low, s.submittedAtomic.load(), s.finishedAtomic.load());
-+        if (inFlight() == 0u)
-+        {
-+            if (low & 0x2u)
-+                s.virtFinish = false;
-+            return false; // direct path (nothing to drain)
-+        }
-+        if (low & 0x200u) // RESET: keep the synchronous path
-+            return false;
-+        // Non-W1C bits are EE-side state: apply now. W1C bits (SIGNAL/FINISH) clear events the queued GS
-+        // work may still raise, so they run in order behind it.
-+        if (full)
-+            writeCsrFull(mem.gs().csr, value & ~0x3ull);
-+        else
-+            writeCsrHalf(mem.gs().csr, off, off == 0u ? (static_cast<uint32_t>(value) & ~0x3u) : static_cast<uint32_t>(value));
-+        const uint32_t w1c = low & 0x3u;
-+        if (w1c)
-+        {
-+            if (w1c & 0x2u)
-+                s.virtFinish = false;
-+            ensureStarted();
-+            Job job;
-+            Item it;
-+            it.csrClear = w1c;
-+            job.items.push_back(std::move(it));
-+            s.csrOps.fetch_add(1, std::memory_order_relaxed);
-+            enqueueJob(mem, std::move(job));
-+            if (w1c & 0x2u)
-+                s.finClearJob = s.submittedAtomic.load(std::memory_order_relaxed);
-+            ps2x_vu1async_dbg::ev('Q', w1c, s.submittedAtomic.load(), s.finishedAtomic.load());
-+        }
-+        return true;
-+    }
-+
-+    void onVsync(PS2Memory &mem)
-+    {
-+        (void)mem;
-+        if (!asyncOn())
-+            return;
-+        static const uint64_t s_lag = []() -> uint64_t {
-+            const char *e = std::getenv("PS2X_VU1_ASYNC_LAG");
-+            const long v = e ? std::atol(e) : 2;
-+            return static_cast<uint64_t>(std::min<long>(7, std::max<long>(1, v)));
-+        }();
-+        State &s = st();
-+        s.vsyncSub[s.vsyncN & 7u] = s.submittedAtomic.load(std::memory_order_relaxed);
-+        ++s.vsyncN;
-+        if (s.vsyncN <= s_lag)
-+            return;
-+        const uint64_t target = s.vsyncSub[(s.vsyncN - 1u - s_lag) & 7u];
-+        if (s.finishedAtomic.load(std::memory_order_acquire) >= target)
-+            return;
-+        const uint64_t t0 = nowNs();
-+        {
-+            std::unique_lock<std::mutex> lk(s.m);
-+            waitReport(lk, [&]() { return s.finished >= target; }, "vsync-lag", target);
-+        }
-+        const uint64_t waited = nowNs() - t0;
-+        s.lagWaits.fetch_add(1, std::memory_order_relaxed);
-+        s.lagWaitNs.fetch_add(waited, std::memory_order_relaxed);
-+        chargeBlocked(waited);
-+    }
-+
-+    bool gsDeferSubmit(PS2Memory &mem, uint32_t pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl)
-+    {
-+        if (!tlsIsWorker || tlsIsGsStage || !gsStageOn() || !data)
-+            return false;
-+        gsStageAppend(mem, GsOpKind::Submit, pathId, data, sizeBytes, path2DirectHl);
-+        return true;
-+    }
-+
-+    bool gsDeferDrain(PS2Memory &mem)
-+    {
-+        if (!tlsIsWorker || tlsIsGsStage || !gsStageOn())
-+            return false;
-+        gsStageAppend(mem, GsOpKind::Drain, 0u, nullptr, 0u, false);
-+        return true;
-+    }
-+
-+    void setNotify(std::function<void()> fn)
-+    {
-+        State &s = st();
-+        std::lock_guard<std::mutex> lk(s.m);
-+        s.notify = std::move(fn);
-+    }
-+
-+    void setContextHooks(std::function<uint32_t()> readFbrst, std::function<void(uint32_t)> applyVpuStopBits)
-+    {
-+        g_readFbrst = std::move(readFbrst);
-+        g_applyVpuStopBits = std::move(applyVpuStopBits);
-+    }
-+
-+    uint32_t workerFbrst()
-+    {
-+        return tlsJobFbrst;
-+    }
-+
-+    void workerNoteVpuStopBits(uint32_t bits)
-+    {
-+        tlsVpuSet = true;
-+        tlsVpuBits = bits;
-+    }
-+
-+    bool applyCompletions(PS2Memory &mem)
-+    {
-+        State &s = st();
-+        if (s.finishedAtomic.load(std::memory_order_acquire) == s.applied)
-+            return false;
-+        std::vector<Completion> done;
-+        {
-+            std::lock_guard<std::mutex> lk(s.m);
-+            done.swap(s.done);
-+        }
-+        for (const Completion &c : done)
-+        {
-+            if (c.vpuSet && g_applyVpuStopBits)
-+                g_applyVpuStopBits(c.vpuBits);
-+            if (c.gif)
-+            {
-+                --s.busyGif;
-+                completeChannel(mem, 2u, 0x1000A000u);
-+            }
-+            if (c.vif1)
-+            {
-+                --s.busyVif1;
-+                completeChannel(mem, 1u, 0x10009000u);
-+            }
-+        }
-+        // A channel that was kicked again while busy must keep STR set.
-+        if (s.busyGif > 0)
-+            mem.m_ioRegisters[0x1000A000u] |= 0x100u;
-+        if (s.busyVif1 > 0)
-+            mem.m_ioRegisters[0x10009000u] |= 0x100u;
-+        s.applied += done.size();
-+        maybeStats();
-+        return !done.empty();
-+    }
-+
-+    void drain(PS2Memory &mem, const char *reason)
-+    {
-+        if (!enabled() || onWorkerThread())
-+            return;
-+        st().drains.fetch_add(1, std::memory_order_relaxed);
-+        chargeBlocked(waitIdle(reason));
-+        applyCompletions(mem);
-+    }
-+
-+    void drainIfOffWorker(const char *reason)
-+    {
-+        if (!enabled() || onWorkerThread())
-+            return;
-+        const uint64_t waited = waitIdle(reason);
-+        if (g_ps2xEeHostThread) // vk22b: GS-direct / readback drains on an EE thread are blocked EE time too
-+            chargeBlocked(waited);
-+    }
-+
-+    // EE thread, from processPendingTransfers(): move GIF + VIF1 transfers into a worker job.
-+    void takeTransfers(PS2Memory &mem)
-+    {
-+        State &s = st();
-+        if (mem.m_pendingGifTransfers.empty() && mem.m_pendingVif1Transfers.empty())
-+            return;
-+        // GIF-only kick while the worker is idle: nothing queued can be overtaken, so let the
-+        // synchronous path in processPendingTransfers() run it on the EE thread right away
-+        // (immediate completion, no thread round trip). Front-end text/sprite code kicks
-+        // tens of thousands of tiny PATH3 packets per second and polls for each one; through
-+        // the worker it ran at ~4 vsync/s and missed menu input. PS2X_VU1_THREAD_GIF_INLINE=0
-+        // sends every GIF kick to the worker.
-+        static const bool s_gifInline = []() {
-+            const char *e = std::getenv("PS2X_VU1_THREAD_GIF_INLINE");
-+            return !(e && e[0] == '0');
-+        }();
-+        if (s_gifInline && mem.m_pendingVif1Transfers.empty() &&
-+            s.finishedAtomic.load(std::memory_order_acquire) == s.submittedAtomic.load(std::memory_order_relaxed))
-+        {
-+            if (s.applied != s.finishedAtomic.load(std::memory_order_acquire))
-+                applyCompletions(mem);
-+            s.inlineGif.fetch_add(1, std::memory_order_relaxed);
-+            if (!mem.m_pendingGifTransfers.empty())
-+                ps2x_vu1async_dbg::ev('I', mem.m_pendingGifTransfers.front().qwc, s.submittedAtomic.load(), s.finishedAtomic.load());
-+            return;
-+        }
-+        ensureStarted();
-+        Job job;
-+        // GIF_STAT.FQC as the synchronous path reports it.
-+        uint32_t observedGifQwc = 0u;
-+        for (const auto &transfer : mem.m_pendingGifTransfers)
-+        {
-+            const uint64_t transferQwc = !transfer.chainData.empty() ? (transfer.chainData.size() / 16u) : transfer.qwc;
-+            observedGifQwc = static_cast<uint32_t>(std::min<uint64_t>(16u, static_cast<uint64_t>(observedGifQwc) + transferQwc));
-+        }
-+        if (observedGifQwc != 0u)
-+        {
-+            constexpr uint32_t kGifStat = 0x10003020u;
-+            constexpr uint32_t kGifFqcMask = 0x1F000000u;
-+            uint32_t &gifStat = mem.m_ioRegisters[kGifStat];
-+            gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
-+            g_ps2xGifFqcPending = true;
-+        }
-+        auto take = [&](std::vector<PS2Memory::PendingTransfer> &list, bool gif) {
-+            for (auto &p : list)
-+            {
-+                if (traceOn())
-+                {
-+                    const uint32_t base = gif ? 0x1000A000u : 0x10009000u;
-+                    char key[192];
-+                    uint32_t w[4] = {};
-+                    if (p.chainData.size() >= 16)
-+                        std::memcpy(w, p.chainData.data(), 16);
-+                    std::snprintf(key, sizeof(key), "%s src=%08x qwc=%u chain=%zu chcr=%08x tadr=%08x first=%08x_%08x_%08x_%08x",
-+                                  gif ? "GIF " : "VIF1", p.srcAddr, p.qwc, p.chainData.size(), mem.m_ioRegisters[base],
-+                                  mem.m_ioRegisters[base + 0x30], w[0], w[1], w[2], w[3]);
-+                    ++s.traceKeys[key];
-+                }
-+                Item it;
-+                it.gif = gif;
-+                it.src = p.srcAddr;
-+                it.qwc = p.qwc;
-+                it.chain = static_cast<uint32_t>(p.chainData.size());
-+                if (!p.chainData.empty())
-+                    it.data = std::move(p.chainData);
-+                else
-+                    it.data = gatherLinear(mem, p.srcAddr, p.qwc, p.fromScratchpad);
-+                if (gif)
-+                {
-+                    it.data.resize(it.data.size() & ~size_t(15)); // GIF consumes whole qwords only
-+                    if (asyncOn() && gifHasFinish(it.data))
-+                    {
-+                        s.virtFinish = true; // vk22: the GS will set CSR.FINISH when it runs this
-+                        ps2x_vu1async_dbg::ev('F', static_cast<uint32_t>(it.data.size() / 16u), s.submittedAtomic.load() + 1u, s.finishedAtomic.load());
-+                        s.finScan.fetch_add(1, std::memory_order_relaxed);
-+                    }
-+                }
-+                job.bytes += it.data.size();
-+                job.items.push_back(std::move(it));
-+            }
-+        };
-+        job.fbrst = g_readFbrst ? g_readFbrst() : 0u;
-+        job.hadGif = !mem.m_pendingGifTransfers.empty();
-+        job.hadVif1 = !mem.m_pendingVif1Transfers.empty();
-+        take(mem.m_pendingGifTransfers, true);
-+        take(mem.m_pendingVif1Transfers, false);
-+        mem.m_pendingGifTransfers.clear();
-+        mem.m_pendingVif1Transfers.clear();
-+        // Debug: PS2X_VU1_THREAD_INLINE=1 runs the job right here on the EE thread
-+        // (all other async hooks stay active) to isolate thread-affinity bugs.
-+        static const bool s_inlineDebug = []() { const char *e = std::getenv("PS2X_VU1_THREAD_INLINE"); return e && e[0] == '1'; }();
-+        if (s_inlineDebug)
-+        {
-+            runJobItems(&mem, job);
-+            if (job.hadGif)
-+                completeChannel(mem, 2u, 0x1000A000u);
-+            if (job.hadVif1)
-+                completeChannel(mem, 1u, 0x10009000u);
-+            return;
-+        }
-+        if (job.hadGif)
-+            ++s.busyGif;
-+        if (job.hadVif1)
-+            ++s.busyVif1;
-+        s.jobs.fetch_add(1, std::memory_order_relaxed);
-+        s.jobBytes.fetch_add(job.bytes, std::memory_order_relaxed);
-+        if (job.bytes >= 256u * 1024u)
-+            s.bigJobs.fetch_add(1, std::memory_order_relaxed);
-+        enqueueJob(mem, std::move(job));
-+        // Debug: PS2X_VU1_THREAD_SYNC=1 runs each job on the worker but waits for it here,
-+        // so completion timing matches the synchronous path (isolates thread vs timing bugs).
-+        static const bool s_syncDebug = []() { const char *e = std::getenv("PS2X_VU1_THREAD_SYNC"); return e && e[0] == '1'; }();
-+        if (s_syncDebug)
-+        {
-+            waitIdle(nullptr);
-+            applyCompletions(mem);
-+            return;
-+        }
-+        // Backpressure: the EE must not run unboundedly ahead of the worker (input lag, memory).
-+        // PS2X_VU1_THREAD_MAXJOBS=<n> (default 32 jobs in flight).
-+        static const uint64_t s_maxJobs = []() -> uint64_t {
-+            const char *e = std::getenv("PS2X_VU1_THREAD_MAXJOBS");
-+            const long v = e ? std::atol(e) : 0;
-+            return v > 0 ? static_cast<uint64_t>(v) : 32u;
-+        }();
-+        if (s.submittedAtomic.load(std::memory_order_relaxed) - s.finishedAtomic.load(std::memory_order_acquire) > s_maxJobs)
-+        {
-+            const uint64_t t0 = nowNs();
-+            {
-+                std::unique_lock<std::mutex> lk(s.m);
-+                waitReport(lk, [&]() { return s.submitted - s.finished <= s_maxJobs / 2; }, "queue-full", s.submitted - s_maxJobs / 2);
-+            }
-+            const uint64_t waited = nowNs() - t0;
-+            s.drainWaitNs.fetch_add(waited, std::memory_order_relaxed);
-+            s.drainsWaited.fetch_add(1, std::memory_order_relaxed);
-+            chargeBlocked(waited);
-+            if (statsOn())
-+            {
-+                std::lock_guard<std::mutex> lk(s.reasonMutex);
-+                ++s.waitReasons["queue-full"];
-+            }
-+        }
-+    }
-+
-+    // EE thread: is a job for this DMA channel still in flight?
-+    bool channelBusy(uint32_t channelBase)
-+    {
-+        State &s = st();
-+        if (channelBase == 0x10009000u)
-+            return s.busyVif1 > 0;
-+        if (channelBase == 0x1000A000u)
-+            return s.busyGif > 0;
-+        return false;
-+    }
-+
-+    bool chcrReadWhileBusy(PS2Memory &mem, uint32_t address, uint32_t &value)
-+    {
-+        static thread_local uint64_t tl_spinStart = 0;
-+        const uint32_t channelBase = address & 0xFFFFFF00u;
-+        if (!channelBusy(channelBase))
-+        {
-+            if (tl_spinStart)
-+            {
-+                st().eeSpinNs.fetch_add(nowNs() - tl_spinStart, std::memory_order_relaxed);
-+                tl_spinStart = 0;
-+            }
-+            return false;
-+        }
-+        if (!tl_spinStart)
-+            tl_spinStart = nowNs();
-+        if (drainOnPoll())
-+        {
-+            drain(mem, "chcr-poll");
-+            return false;
-+        }
-+        if (asyncOn())
-+        {
-+            // vk22: the transfer's data was copied at kick and later kicks queue behind it, so to the EE the
-+            // channel is done. The completion (D_STAT CIS, DMAC interrupt) still arrives when the job ran.
-+            st().virtPolls.fetch_add(1, std::memory_order_relaxed);
-+            value = mem.m_ioRegisters[address] & ~0x100u;
-+            return true;
-+        }
-+        // PS2X_EEVU1_OVERLAP=<n> (experiment, default off): a D1 CHCR poll reports the channel
-+        // idle (STR=0) while at most n VIF1 jobs are still queued, so the EE builds the next
-+        // packet while VU1 works. Data was copied at kick time; later kicks queue in order.
-+        static const uint64_t s_overlap = []() -> uint64_t {
-+            const char *e = std::getenv("PS2X_EEVU1_OVERLAP");
-+            const long v = e ? std::atol(e) : 0;
-+            return v > 0 ? static_cast<uint64_t>(v) : 0u;
-+        }();
-+        if (s_overlap && channelBase == 0x10009000u && (address & 0xFFu) == 0u)
-+        {
-+            State &s = st();
-+            const uint64_t inFlight = s.submittedAtomic.load(std::memory_order_relaxed) - s.finishedAtomic.load(std::memory_order_acquire);
-+            if (inFlight <= s_overlap)
-+            {
-+                value = mem.m_ioRegisters[address] & ~0x100u;
-+                return true;
-+            }
-+        }
-+        st().busyPolls.fetch_add(1, std::memory_order_relaxed);
-+        value = mem.m_ioRegisters[address] | 0x100u;
-+        return true;
-+    }
-+} // namespace ps2x_vu1async
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+index 69742546fe840ca18a1a73bba2421d00499e1174..64f337e84bc4004cf2012c528580103be6108b61 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+@@ -36,15 +36,15 @@ void VU1Interpreter::execUpper(uint32_t instr)
+     float normalizedAcc[4];
+     for (uint32_t component = 0; component < 4u; ++component)
+     {
+-        normalizedVs[component] = normalizeOperand(m_state.vf[fs][component]);
+-        normalizedVt[component] = normalizeOperand(m_state.vf[ft][component]);
+-        normalizedAcc[component] = normalizeOperand(m_state.acc[component]);
++        normalizedVs[component] = vuNormOperand(m_state.vf[fs][component]);
++        normalizedVt[component] = vuNormOperand(m_state.vf[ft][component]);
++        normalizedAcc[component] = vuNormOperand(m_state.acc[component]);
+     }
+     const float *vs = normalizedVs;
+     const float *vt = normalizedVt;
+     const float *acc = normalizedAcc;
+-    const float q = normalizeOperand(m_state.q);
+-    const float i = normalizeOperand(m_state.i);
++    const float q = vuNormOperand(m_state.q);
++    const float i = vuNormOperand(m_state.i);
+     float result[4];
+ 
+     // Upper opcode decoding (bits 5:0 of upper word)
+@@ -55,7 +55,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+     case 0x02:
+     case 0x03: // ADDbc
+     {
+-        float bc = broadcast(vt, op & 3);
++        float bc = vuNormOperand(vt[(op & 3) & 3u]);
+         for (int c = 0; c < 4; c++)
+             result[c] = vs[c] + bc;
+         applyFmacDest(vd, result, dest);
+@@ -66,7 +66,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+     case 0x06:
+     case 0x07: // SUBbc
+     {
+-        float bc = broadcast(vt, op & 3);
++        float bc = vuNormOperand(vt[(op & 3) & 3u]);
+         for (int c = 0; c < 4; c++)
+             result[c] = vs[c] - bc;
+         applyFmacDest(vd, result, dest);
+@@ -77,7 +77,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+     case 0x0A:
+     case 0x0B: // MADDbc
+     {
+-        float bc = broadcast(vt, op & 3);
++        float bc = vuNormOperand(vt[(op & 3) & 3u]);
+         for (int c = 0; c < 4; c++)
+             result[c] = acc[c] + vs[c] * bc;
+         applyFmacDest(vd, result, dest);
+@@ -88,7 +88,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+     case 0x0E:
+     case 0x0F: // MSUBbc
+     {
+-        float bc = broadcast(vt, op & 3);
++        float bc = vuNormOperand(vt[(op & 3) & 3u]);
+         for (int c = 0; c < 4; c++)
+             result[c] = acc[c] - vs[c] * bc;
+         applyFmacDest(vd, result, dest);
+@@ -99,7 +99,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+     case 0x12:
+     case 0x13: // MAXbc
+     {
+-        float bc = broadcast(vt, op & 3);
++        float bc = vuNormOperand(vt[(op & 3) & 3u]);
+         for (int c = 0; c < 4; c++)
+             result[c] = (vs[c] > bc) ? vs[c] : bc;
+         applyDest(vd, result, dest);
+@@ -110,7 +110,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+     case 0x16:
+     case 0x17: // MINIbc
+     {
+-        float bc = broadcast(vt, op & 3);
++        float bc = vuNormOperand(vt[(op & 3) & 3u]);
+         for (int c = 0; c < 4; c++)
+             result[c] = (vs[c] < bc) ? vs[c] : bc;
+         applyDest(vd, result, dest);
+@@ -121,7 +121,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+     case 0x1A:
+     case 0x1B: // MULbc
+     {
+-        float bc = broadcast(vt, op & 3);
++        float bc = vuNormOperand(vt[(op & 3) & 3u]);
+         for (int c = 0; c < 4; c++)
+             result[c] = vs[c] * bc;
+         applyFmacDest(vd, result, dest);
+@@ -249,7 +249,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+         case 0x02:
+         case 0x03: // ADDAbc
+         {
+-            float bc = broadcast(vt, specialOp & 3);
++            float bc = vuNormOperand(vt[(specialOp & 3) & 3u]);
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] + bc;
+             applyFmacDestAcc(result, dest);
+@@ -260,7 +260,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+         case 0x06:
+         case 0x07: // SUBAbc
+         {
+-            float bc = broadcast(vt, specialOp & 3);
++            float bc = vuNormOperand(vt[(specialOp & 3) & 3u]);
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] - bc;
+             applyFmacDestAcc(result, dest);
+@@ -271,7 +271,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+         case 0x0A:
+         case 0x0B: // MADDAbc
+         {
+-            float bc = broadcast(vt, specialOp & 3);
++            float bc = vuNormOperand(vt[(specialOp & 3) & 3u]);
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] + vs[c] * bc;
+             applyFmacDestAcc(result, dest);
+@@ -282,7 +282,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+         case 0x0E:
+         case 0x0F: // MSUBAbc
+         {
+-            float bc = broadcast(vt, specialOp & 3);
++            float bc = vuNormOperand(vt[(specialOp & 3) & 3u]);
+             for (int c = 0; c < 4; c++)
+                 result[c] = acc[c] - vs[c] * bc;
+             applyFmacDestAcc(result, dest);
+@@ -361,7 +361,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+         case 0x1A:
+         case 0x1B: // MULAbc
+         {
+-            float bc = broadcast(vt, specialOp & 3);
++            float bc = vuNormOperand(vt[(specialOp & 3) & 3u]);
+             for (int c = 0; c < 4; c++)
+                 result[c] = vs[c] * bc;
+             applyFmacDestAcc(result, dest);

@@ -353,12 +353,13 @@ extern "C"
 }
 // Debug: BLACKKAT_KEYSCRIPT="7000:x:200,8500:down:150,9000:x+e:300" presses key(s) at absolute
 // times (ms since start), held for the given ms. Keys: x z c v enter up down left right space
-// q e lshift rshift tab w a s d; '+' joins keys pressed together.
+// q e lshift rshift tab w a s d f8 f9; '+' joins keys pressed together.
 static int blackkatKeyCode(const std::string &t)
 {
     static const std::pair<const char *, int> m[] = {{"x", 88}, {"z", 90}, {"c", 67}, {"v", 86}, {"enter", 257},
         {"up", 265}, {"down", 264}, {"left", 263}, {"right", 262}, {"space", 32}, {"q", 81}, {"e", 69},
-        {"lshift", 340}, {"rshift", 344}, {"tab", 258}, {"w", 87}, {"a", 65}, {"s", 83}, {"d", 68}};
+        {"lshift", 340}, {"rshift", 344}, {"tab", 258}, {"w", 87}, {"a", 65}, {"s", 83}, {"d", 68},
+        {"f8", 297}, {"f9", 298}};
     for (const auto &kv : m)
         if (t == kv.first)
             return kv.second;

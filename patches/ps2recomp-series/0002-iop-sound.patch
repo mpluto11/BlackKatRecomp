@@ -21,14 +21,20 @@ index e09642e30c09746581aa65820f851975811d470a..33f3b41a854b2f481af7b718d169932c
          }
          case 0x26:
 diff --git a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
-index 4832d8f5ba4e4ce4915a3921f5acd931dd51d457..b9c17be3c5b1281cfd769dcd591bab7ab07dfd13 100644
+index 4832d8f5ba4e4ce4915a3921f5acd931dd51d457..51e0344cdf56021e3f8d6db499690bb0608f9ba7 100644
 --- a/ps2xIOP/src/emulator/core/iop_kernel.cpp
 +++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp
-@@ -4,11 +4,18 @@
+@@ -4,11 +4,24 @@
  #include "../iop_emulator_const.h"
  
  #include <algorithm>
 +#include <cstdlib>
++#include <cstdio>
++#include <cstring>
++#include <cstdint>
++#include <vector>
++
++extern "C" void ps2x_ss_store_bytes(int kind, const uint8_t *p, size_t n);
  
  namespace ps2x::iop::detail
  {
@@ -43,7 +49,34 @@ index 4832d8f5ba4e4ce4915a3921f5acd931dd51d457..b9c17be3c5b1281cfd769dcd591bab7a
          uint32_t alignUp(uint32_t value, uint32_t alignment)
          {
              if (alignment <= 1u)
-@@ -26,6 +33,7 @@ namespace ps2x::iop::detail
+@@ -16,16 +29,34 @@ namespace ps2x::iop::detail
+             const uint32_t mask = alignment - 1u;
+             return (value + mask) & ~mask;
+         }
++
++        IopKernel *g_ssKernel = nullptr;
++        bool g_ssWant = false;
++        bool g_ssApplyOn = false;
++        std::vector<uint8_t> g_ssApply;
++
++        void appendU32(std::vector<uint8_t> &b, uint32_t v)
++        {
++            const auto *p = reinterpret_cast<const uint8_t *>(&v);
++            b.insert(b.end(), p, p + 4);
++        }
++        void appendU64(std::vector<uint8_t> &b, uint64_t v)
++        {
++            const auto *p = reinterpret_cast<const uint8_t *>(&v);
++            b.insert(b.end(), p, p + 8);
++        }
+     }
+ 
+     IopKernel::IopKernel(IopMemory &memory) noexcept
+         : m_memory(memory)
+     {
++        g_ssKernel = this;
+     }
+ 
      void IopKernel::reset()
      {
          m_threads.clear();
@@ -51,7 +84,7 @@ index 4832d8f5ba4e4ce4915a3921f5acd931dd51d457..b9c17be3c5b1281cfd769dcd591bab7a
          m_semaphores.clear();
          m_eventFlags.clear();
          m_nextThreadId = 1;
-@@ -62,6 +70,7 @@ namespace ps2x::iop::detail
+@@ -62,6 +93,7 @@ namespace ps2x::iop::detail
              }
              const int id = thread.id;
              m_threads.emplace(id, std::move(thread));
@@ -59,7 +92,7 @@ index 4832d8f5ba4e4ce4915a3921f5acd931dd51d457..b9c17be3c5b1281cfd769dcd591bab7a
              setV0(id);
              return true;
          }
-@@ -77,6 +86,7 @@ namespace ps2x::iop::detail
+@@ -77,6 +109,7 @@ namespace ps2x::iop::detail
              if (it->second.stackBase != 0u)
                  (void)m_memory.freeAllocation(it->second.stackBase);
              m_threads.erase(it);
@@ -67,7 +100,7 @@ index 4832d8f5ba4e4ce4915a3921f5acd931dd51d457..b9c17be3c5b1281cfd769dcd591bab7a
              setV0(0);
              return true;
          }
-@@ -107,6 +117,8 @@ namespace ps2x::iop::detail
+@@ -107,6 +140,8 @@ namespace ps2x::iop::detail
              if (m_currentThread != nullptr)
              {
                  m_currentThread->state = ordinal == 9 ? IopThreadState::Dead : IopThreadState::Dormant;
@@ -76,7 +109,7 @@ index 4832d8f5ba4e4ce4915a3921f5acd931dd51d457..b9c17be3c5b1281cfd769dcd591bab7a
                  cpu.stopped = true;
                  cpu.yielded = true;
              }
-@@ -669,8 +681,44 @@ namespace ps2x::iop::detail
+@@ -669,8 +704,44 @@ namespace ps2x::iop::detail
          cpu.yielded = true;
      }
  
@@ -121,9 +154,80 @@ index 4832d8f5ba4e4ce4915a3921f5acd931dd51d457..b9c17be3c5b1281cfd769dcd591bab7a
          for (auto &[id, thread] : m_threads)
          {
              if (thread.state == IopThreadState::Delay && thread.wakeCycle <= currentCycle)
-@@ -699,6 +747,13 @@ namespace ps2x::iop::detail
+@@ -698,7 +769,84 @@ namespace ps2x::iop::detail
+ 
      uint64_t IopKernel::nextWakeCycle(uint64_t fallback) const
      {
++        if (g_ssWant)
++        {
++            std::vector<uint8_t> b;
++            appendU32(b, 1u);
++            const uint32_t curId = m_currentThread ? static_cast<uint32_t>(m_currentThread->id) : 0u;
++            appendU32(b, curId);
++            appendU32(b, m_nextThreadId);
++            appendU32(b, m_nextSemaphoreId);
++            appendU32(b, m_nextEventFlagId);
++            appendU32(b, static_cast<uint32_t>(m_threads.size()));
++            for (const auto &[id, thread] : m_threads)
++            {
++                appendU32(b, static_cast<uint32_t>(thread.id));
++                appendU32(b, static_cast<uint32_t>(thread.state));
++                appendU32(b, thread.entry);
++                appendU32(b, thread.stackBase);
++                appendU32(b, thread.stackSize);
++                appendU32(b, thread.priority);
++                appendU32(b, thread.initialPriority);
++                appendU32(b, thread.option);
++                appendU32(b, thread.attr);
++                appendU64(b, thread.wakeCycle);
++                appendU32(b, static_cast<uint32_t>(thread.waitId));
++                appendU32(b, thread.waitBits);
++                appendU32(b, thread.waitMode);
++                appendU32(b, thread.waitResultAddress);
++                appendU32(b, static_cast<uint32_t>(thread.wakeupCount));
++                for (uint32_t r : thread.cpu.gpr)
++                    appendU32(b, r);
++                appendU32(b, thread.cpu.hi);
++                appendU32(b, thread.cpu.lo);
++                appendU32(b, thread.cpu.pc);
++                for (uint32_t r : thread.cpu.cop0)
++                    appendU32(b, r);
++                appendU32(b, thread.cpu.pendingLoadReg);
++                appendU32(b, thread.cpu.pendingLoadValue);
++                appendU32(b, thread.cpu.branchTarget);
++                uint32_t flags = 0;
++                if (thread.cpu.pendingLoad)
++                    flags |= 1u;
++                if (thread.cpu.branchPending)
++                    flags |= 2u;
++                if (thread.cpu.stopped)
++                    flags |= 4u;
++                if (thread.cpu.yielded)
++                    flags |= 8u;
++                if (thread.cpu.exception)
++                    flags |= 16u;
++                appendU32(b, flags);
++            }
++            appendU32(b, static_cast<uint32_t>(m_semaphores.size()));
++            for (const auto &[id, s] : m_semaphores)
++            {
++                appendU32(b, static_cast<uint32_t>(s.id));
++                appendU32(b, s.attr);
++                appendU32(b, s.option);
++                appendU32(b, static_cast<uint32_t>(s.current));
++                appendU32(b, static_cast<uint32_t>(s.maximum));
++            }
++            appendU32(b, static_cast<uint32_t>(m_eventFlags.size()));
++            for (const auto &[id, e] : m_eventFlags)
++            {
++                appendU32(b, static_cast<uint32_t>(e.id));
++                appendU32(b, e.bits);
++                appendU32(b, e.attr);
++                appendU32(b, e.option);
++            }
++            ps2x_ss_store_bytes(1, b.data(), b.size());
++            g_ssWant = false;
++        }
          uint64_t nextWake = fallback;
 +        if (iopFastSched() && !m_threadListDirty)
 +        {
@@ -135,17 +239,121 @@ index 4832d8f5ba4e4ce4915a3921f5acd931dd51d457..b9c17be3c5b1281cfd769dcd591bab7a
          for (const auto &[id, thread] : m_threads)
          {
              if (thread.state == IopThreadState::Delay)
-@@ -719,6 +774,9 @@ namespace ps2x::iop::detail
+@@ -719,6 +867,113 @@ namespace ps2x::iop::detail
  
      void IopKernel::cleanupDeadThreads()
      {
++        if (g_ssApplyOn)
++        {
++            const uint8_t *p = g_ssApply.data();
++            const size_t n = g_ssApply.size();
++            size_t o = 0;
++            auto ru32 = [&](uint32_t &v) -> bool {
++                if (o + 4 > n)
++                    return false;
++                std::memcpy(&v, p + o, 4);
++                o += 4;
++                return true;
++            };
++            auto ru64 = [&](uint64_t &v) -> bool {
++                if (o + 8 > n)
++                    return false;
++                std::memcpy(&v, p + o, 8);
++                o += 8;
++                return true;
++            };
++            uint32_t layout = 0, curId = 0, nextTid = 0, nextSem = 0, nextEv = 0, nthreads = 0;
++            bool ok = ru32(layout) && layout == 1u && ru32(curId) && ru32(nextTid) && ru32(nextSem) &&
++                      ru32(nextEv) && ru32(nthreads);
++            std::map<int, IopThread> threads;
++            for (uint32_t i = 0; ok && i < nthreads; ++i)
++            {
++                IopThread th;
++                uint32_t id = 0, state = 0, waitId = 0, wakeup = 0, flags = 0;
++                ok = ru32(id) && ru32(state) && ru32(th.entry) && ru32(th.stackBase) && ru32(th.stackSize) &&
++                     ru32(th.priority) && ru32(th.initialPriority) && ru32(th.option) && ru32(th.attr) &&
++                     ru64(th.wakeCycle) && ru32(waitId) && ru32(th.waitBits) && ru32(th.waitMode) &&
++                     ru32(th.waitResultAddress) && ru32(wakeup);
++                if (!ok)
++                    break;
++                th.id = static_cast<int>(id);
++                th.state = static_cast<IopThreadState>(state);
++                th.waitId = static_cast<int>(waitId);
++                th.wakeupCount = static_cast<int>(wakeup);
++                for (int r = 0; r < 32 && ok; ++r)
++                    ok = ru32(th.cpu.gpr[static_cast<size_t>(r)]);
++                ok = ok && ru32(th.cpu.hi) && ru32(th.cpu.lo) && ru32(th.cpu.pc);
++                for (int r = 0; r < 32 && ok; ++r)
++                    ok = ru32(th.cpu.cop0[static_cast<size_t>(r)]);
++                ok = ok && ru32(th.cpu.pendingLoadReg) && ru32(th.cpu.pendingLoadValue) &&
++                     ru32(th.cpu.branchTarget) && ru32(flags);
++                if (!ok)
++                    break;
++                th.cpu.pendingLoad = (flags & 1u) != 0;
++                th.cpu.branchPending = (flags & 2u) != 0;
++                th.cpu.stopped = (flags & 4u) != 0;
++                th.cpu.yielded = (flags & 8u) != 0;
++                th.cpu.exception = (flags & 16u) != 0;
++                threads[th.id] = std::move(th);
++            }
++            uint32_t nsem = 0;
++            std::map<int, Semaphore> sems;
++            ok = ok && ru32(nsem);
++            for (uint32_t i = 0; ok && i < nsem; ++i)
++            {
++                Semaphore s;
++                uint32_t id = 0, current = 0, maximum = 0;
++                ok = ru32(id) && ru32(s.attr) && ru32(s.option) && ru32(current) && ru32(maximum);
++                if (!ok)
++                    break;
++                s.id = static_cast<int>(id);
++                s.current = static_cast<int>(current);
++                s.maximum = static_cast<int>(maximum);
++                sems[s.id] = s;
++            }
++            uint32_t nev = 0;
++            std::map<int, EventFlag> evs;
++            ok = ok && ru32(nev);
++            for (uint32_t i = 0; ok && i < nev; ++i)
++            {
++                EventFlag e;
++                uint32_t id = 0;
++                ok = ru32(id) && ru32(e.bits) && ru32(e.attr) && ru32(e.option);
++                if (!ok)
++                    break;
++                e.id = static_cast<int>(id);
++                evs[e.id] = e;
++            }
++            if (ok)
++            {
++                m_threads = std::move(threads);
++                m_semaphores = std::move(sems);
++                m_eventFlags = std::move(evs);
++                m_nextThreadId = nextTid;
++                m_nextSemaphoreId = nextSem;
++                m_nextEventFlagId = nextEv;
++                m_threadListDirty = true;
++                m_currentThread = nullptr;
++                if (curId != 0)
++                {
++                    auto it = m_threads.find(static_cast<int>(curId));
++                    if (it != m_threads.end())
++                        m_currentThread = &it->second;
++                }
++                std::fprintf(stderr, "[savestate] iopk unpack threads=%zu cur=%u\n", m_threads.size(), curId);
++            }
++            else
++                std::fprintf(stderr, "[savestate] iopk unpack failed\n");
++            g_ssApplyOn = false;
++            g_ssApply.clear();
++        }
 +        // Dead is only set by ExitDeleteThread and terminateThreadsInRange, which raise m_deadPending.
 +        if (iopFastSched() && !m_deadPending)
 +            return;
          for (auto thread = m_threads.begin(); thread != m_threads.end();)
          {
              if (thread->second.state != IopThreadState::Dead)
-@@ -729,7 +787,9 @@ namespace ps2x::iop::detail
+@@ -729,7 +984,9 @@ namespace ps2x::iop::detail
              if (thread->second.stackBase != 0u)
                  (void)m_memory.freeAllocation(thread->second.stackBase);
              thread = m_threads.erase(thread);
@@ -155,7 +363,7 @@ index 4832d8f5ba4e4ce4915a3921f5acd931dd51d457..b9c17be3c5b1281cfd769dcd591bab7a
      }
  
      void IopKernel::terminateThreadsInRange(uint32_t base, uint32_t size)
-@@ -738,7 +798,10 @@ namespace ps2x::iop::detail
+@@ -738,7 +995,26 @@ namespace ps2x::iop::detail
          {
              const uint32_t pc = IopMemory::physicalAddress(thread.cpu.pc);
              if (pc >= base && pc < base + size)
@@ -165,6 +373,22 @@ index 4832d8f5ba4e4ce4915a3921f5acd931dd51d457..b9c17be3c5b1281cfd769dcd591bab7a
 +            }
          }
      }
++
++    extern "C" void ps2x_ss_pull_iopk(void)
++    {
++        if (!g_ssKernel)
++            return;
++        g_ssWant = true;
++        (void)g_ssKernel->nextWakeCycle(0);
++    }
++    extern "C" void ps2x_ss_apply_iopk(const uint8_t *p, size_t n)
++    {
++        if (!g_ssKernel || !p || !n)
++            return;
++        g_ssApply.assign(p, p + n);
++        g_ssApplyOn = true;
++        g_ssKernel->cleanupDeadThreads();
++    }
  }
 diff --git a/ps2xIOP/src/emulator/core/iop_kernel.h b/ps2xIOP/src/emulator/core/iop_kernel.h
 index 49771024477e7655269f39e2b79c455c0cb693f4..694ea056f7c66d211432f23fcb60de3284fd94e5 100644
@@ -192,10 +416,10 @@ index 49771024477e7655269f39e2b79c455c0cb693f4..694ea056f7c66d211432f23fcb60de32
      };
  }
 diff --git a/ps2xIOP/src/emulator/core/iop_memory.cpp b/ps2xIOP/src/emulator/core/iop_memory.cpp
-index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da6364d7282d6 100644
+index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b6e95673d 100644
 --- a/ps2xIOP/src/emulator/core/iop_memory.cpp
 +++ b/ps2xIOP/src/emulator/core/iop_memory.cpp
-@@ -1,8 +1,888 @@
+@@ -1,8 +1,1029 @@
 +#include <cstdio>
 +#include <cstdlib>
  #include "iop_memory.h"
@@ -248,6 +472,9 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da636
 +        std::chrono::steady_clock::time_point lastBlock{};
 +        double maxGapMs = 0.0;
 +        uint32_t fillMin = ~0u, fillMax = 0;
++        int16_t prevL = 0, prevR = 0;
++        bool havePrev = false;
++        uint64_t joinFixes = 0;
 +
 +        Spu2Out()
 +        {
@@ -339,9 +566,39 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da636
 +                clip += (v >= 32767 || v <= -32768);
 +            }
 +            sqN += frames * 2;
++            // ADMA blocks join the previous block's last sample smoothly, but
++            // the second sample (index 1) is often a huge jump (~16% of blocks,
++            // p95 ~1800, max ~6000). That is a one-sample splice at the 10.67 ms
++            // grid and is the crackle. The first sample is left as a false
++            // continuation; fade from the previous frame into the rest of the
++            // block, replacing that outlier.
++            const int16_t *src = lr;
++            int16_t fadeBuf[512 * 2];
++            if (havePrev && frames >= 2u && frames <= 512u &&
++                (std::abs((int)lr[2] - (int)lr[0]) > 600 || std::abs((int)lr[3] - (int)lr[1]) > 600))
++            {
++                std::memcpy(fadeBuf, lr, frames * 2u * sizeof(int16_t));
++                const uint32_t n = std::min(frames, 96u);
++                // i=0 targets sample 1 (the start of the real new audio).
++                for (uint32_t i = 0; i < n; ++i)
++                {
++                    const float w = (float)(i + 1u) / (float)n;
++                    const uint32_t ti = (i == 0u) ? 1u : i;
++                    fadeBuf[i * 2]     = (int16_t)std::lrintf(prevL * (1.0f - w) + (float)lr[ti * 2] * w);
++                    fadeBuf[i * 2 + 1] = (int16_t)std::lrintf(prevR * (1.0f - w) + (float)lr[ti * 2 + 1] * w);
++                }
++                src = fadeBuf;
++                ++joinFixes;
++            }
++            if (frames)
++            {
++                prevL = src[(frames - 1u) * 2];
++                prevR = src[(frames - 1u) * 2 + 1];
++                havePrev = true;
++            }
 +            if (wav)
 +            {
-+                std::fwrite(lr, sizeof(int16_t), frames * 2, wav);
++                std::fwrite(src, sizeof(int16_t), frames * 2, wav);
 +                wavFrames += frames;
 +                if ((blocks % 94u) == 0u) patchHeader();
 +            }
@@ -353,7 +610,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da636
 +                for (uint32_t i = 0; i < frames; ++i)
 +                {
 +                    const uint32_t k = (w + i) & (kRing - 1u);
-+                    ring[k * 2] = lr[i * 2]; ring[k * 2 + 1] = lr[i * 2 + 1];
++                    ring[k * 2] = src[i * 2]; ring[k * 2 + 1] = src[i * 2 + 1];
 +                }
 +                wpos.store(w + frames, std::memory_order_release);
 +            }
@@ -361,21 +618,24 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da636
 +            {
 +                const double rms = sqN ? std::sqrt(sumSq / (double)sqN) : 0.0;
 +                const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-+                std::fprintf(stderr, "[spu2] t=%.1f blocks=%llu (%.1f/s avg) rms=%.0f clip=%u kon0=%llu kon1=%llu ring=%u fill=[%u,%u] maxGap=%.1fms step=%.4f underruns=%llu drops=%llu silent=%llu\n",
++                std::fprintf(stderr, "[spu2] t=%.1f blocks=%llu (%.1f/s avg) rms=%.0f clip=%u kon0=%llu kon1=%llu ring=%u fill=[%u,%u] maxGap=%.1fms step=%.4f underruns=%llu drops=%llu silent=%llu joins=%llu\n",
 +                             el, (unsigned long long)blocks, blocks / el, rms, clip, (unsigned long long)konWrites[0], (unsigned long long)konWrites[1],
 +                             wpos.load() - rpos.load(), fillMin == ~0u ? 0u : fillMin, fillMax, maxGapMs, stepSm, (unsigned long long)underruns, (unsigned long long)drops,
-+                             (unsigned long long)silent);
++                             (unsigned long long)silent, (unsigned long long)joinFixes);
++                joinFixes = 0;
 +                fillMin = ~0u; fillMax = 0; maxGapMs = 0.0;
 +                sumSq = 0.0; sqN = 0; clip = 0;
 +            }
 +        }
 +
 +        // Consumer (host audio thread, single reader). Drift control: reads with a fractional step
-+        // 1 +/- 0.5% steered by the ring fill (target kTarget frames, ~85 ms) and linear
++        // 1 +/- 0.5% steered by the ring fill (target kTarget frames, ~256 ms) and linear
 +        // interpolation, so small clock differences between the emulated 48 kHz ADMA stream and the
 +        // device are absorbed inaudibly. Safety nets: on underrun it plays silence until the ring has
-+        // refilled to kTarget; above kHigh it skips ahead to kTarget.
-+        static constexpr uint32_t kTarget = 4096, kHigh = 16384;
++        // refilled to kTarget; above kHigh it skips ahead to kTarget (declick). kHigh is only ~43 ms
++        // above the target so a post-underrun catch-up burst cannot sit at ~15k frames and pin the
++        // +0.5% cap for tens of seconds (CGR-7).
++        static constexpr uint32_t kTarget = 12288, kHigh = 14336;
 +        bool primed = false;
 +        double frac = 0.0, stepSm = 1.0;
 +        // PS2X_SPU2_DRIFT_INTERP (default 1): 4-point Catmull-Rom instead of linear for the drift
@@ -388,18 +648,23 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da636
 +            const uint32_t w = wpos.load(std::memory_order_acquire);
 +            uint32_t avail = w - r;
 +            if (avail > kHigh) { r = w - kTarget; avail = kTarget; frac = 0.0; ++drops; if (declick) rampIn = kRamp; }
-+            if (!primed && avail >= kTarget) { primed = true; if (declick) rampIn = kRamp; }
++            // Resume as soon as a few frames are queued. Waiting for kTarget (256 ms) after
++            // every underrun was the CGR-7 stutter during real EE slowdowns: play, silence,
++            // wait for a full buffer, play, repeat.
++            if (!primed && avail > 8u) { primed = true; if (declick) rampIn = kRamp; }
 +            uint32_t n = 0;
 +            const uint32_t need = cubic ? 2u : 1u;
 +            if (primed)
 +            {
 +                const double err = ((double)avail - (double)kTarget) / (double)kTarget;
-+                const double want = 1.0 + std::clamp(err * 0.01, -0.005, 0.005);
++                // Don't pitch-warp while the ring is draining (EE slower than real time).
++                // The ±0.5% steer is only for small clock drift around the target fill.
++                const double want = (avail < kTarget / 2u) ? 1.0 : (1.0 + std::clamp(err * 0.01, -0.005, 0.005));
 +                stepSm += (want - stepSm) * 0.05;
 +                for (; n < frames; ++n)
 +                {
 +                    const uint32_t i0 = (uint32_t)frac;
-+                    if (i0 + need >= avail) { primed = false; ++underruns; break; }
++                    if (i0 + need >= avail) { ++underruns; break; }
 +                    const float t = (float)(frac - i0);
 +                    float o[2];
 +                    for (int c = 0; c < 2; ++c)
@@ -436,17 +701,26 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da636
 +                rpos.store(r + used, std::memory_order_release);
 +            }
 +            silent += frames - n;
-+            if (declick)
++            // Short gaps: hold the last sample (no decay). A fast 0.92 fade-to-silence
++            // plus a 256 ms re-prime was the crackle/stutter. A slow fade is used only
++            // if the stall lasts longer than ~40 ms (about two callback periods).
++            if (n < frames)
 +            {
++                static uint32_t s_hold = 0;
++                if (n > 0)
++                    s_hold = 0;
++                s_hold += (frames - n);
++                const bool longStall = s_hold > 1920u; // ~40 ms at 48 kHz
 +                for (; n < frames; ++n)
 +                {
-+                    lastL *= 0.92f; lastR *= 0.92f;
++                    if (longStall && declick)
++                    {
++                        lastL *= 0.9985f; lastR *= 0.9985f;
++                    }
 +                    out[n * 2] = (int16_t)std::lrint(lastL);
 +                    out[n * 2 + 1] = (int16_t)std::lrint(lastR);
 +                }
 +            }
-+            else
-+                std::memset(out + n * 2, 0, (size_t)(frames - n) * 4);
 +        }
 +    };
 +    Spu2Out &spu2Out() { static Spu2Out s; return s; }
@@ -1080,11 +1354,204 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da636
 +extern "C" void ps2x_spu2_pull(int16_t *out, uint32_t frames) { spu2Out().pull(out, frames); }
 +extern "C" void ps2x_spu2_out_disable() { if (!spu2Out().sim) spu2Out().outOn.store(false); }
 +extern "C" bool ps2x_spu2_out_enabled() { return spu2Out().outOn.load() && !spu2Out().sim; }
++extern "C" uint32_t ps2x_spu2_ring_avail()
++{
++    auto &o = spu2Out();
++    return o.wpos.load(std::memory_order_acquire) - o.rpos.load(std::memory_order_relaxed);
++}
++extern "C" uint32_t ps2x_spu2_ring_target() { return Spu2Out::kTarget; }
++
++extern "C" void ps2x_ss_store_spu2(const uint16_t *hw, size_t count);
++extern "C" void ps2x_ss_pull_spu2(void)
++{
++    Spu2Voices &sv = spu2Voices();
++    ps2x_ss_store_spu2(sv.ram.data(), sv.ram.size());
++}
++
++extern "C" void ps2x_ss_apply_spu2(const uint16_t *hw, size_t count)
++{
++    Spu2Voices &sv = spu2Voices();
++    if (!hw || !count)
++        return;
++    const size_t n = std::min(count, sv.ram.size());
++    std::memcpy(sv.ram.data(), hw, n * sizeof(uint16_t));
++    auto &out = spu2Out();
++    const uint32_t r = out.rpos.load(std::memory_order_relaxed);
++    for (uint32_t i = 0; i < Spu2Out::kTarget; ++i)
++    {
++        const uint32_t k = (r + i) & (Spu2Out::kRing - 1u);
++        out.ring[k * 2] = 0;
++        out.ring[k * 2 + 1] = 0;
++    }
++    out.wpos.store(r + Spu2Out::kTarget, std::memory_order_release);
++    out.t0 = std::chrono::steady_clock::now();
++    out.blocks = 0;
++    out.fillMin = ~0u;
++    out.fillMax = 0;
++    out.maxGapMs = 0.0;
++    out.primed = true;
++    out.frac = 0.0;
++    out.stepSm = 1.0;
++    if (out.declick)
++        out.rampIn = Spu2Out::kRamp;
++}
++
++extern "C" void ps2x_ss_store_spuv(const uint8_t *p, size_t n);
++extern "C" void ps2x_ss_pull_spuv(void)
++{
++    Spu2Voices &sv = spu2Voices();
++    std::vector<uint8_t> b;
++    auto au32 = [&](uint32_t v) {
++        const auto *p = reinterpret_cast<const uint8_t *>(&v);
++        b.insert(b.end(), p, p + 4);
++    };
++    au32(1u);
++    au32(sv.on ? 1u : 0u);
++    au32(sv.tsa[0]);
++    au32(sv.tsa[1]);
++    au32(sv.endx[0]);
++    au32(sv.endx[1]);
++    const auto *g = reinterpret_cast<const uint8_t *>(&sv.gain);
++    b.insert(b.end(), g, g + 4);
++    au32(static_cast<uint32_t>(sizeof(Spu2Voices::Voice)));
++    b.insert(b.end(), reinterpret_cast<const uint8_t *>(&sv.v[0][0]),
++             reinterpret_cast<const uint8_t *>(&sv.v[0][0]) + sizeof(sv.v));
++    ps2x_ss_store_spuv(b.data(), b.size());
++}
++
++extern "C" void ps2x_ss_apply_spuv(const uint8_t *p, size_t n)
++{
++    if (!p || n < 32)
++        return;
++    Spu2Voices &sv = spu2Voices();
++    size_t o = 0;
++    auto ru32 = [&](uint32_t &v) -> bool {
++        if (o + 4 > n)
++            return false;
++        std::memcpy(&v, p + o, 4);
++        o += 4;
++        return true;
++    };
++    uint32_t layout = 0, on = 0, vsz = 0;
++    if (!ru32(layout) || layout != 1u || !ru32(on) || !ru32(sv.tsa[0]) || !ru32(sv.tsa[1]) ||
++        !ru32(sv.endx[0]) || !ru32(sv.endx[1]) || o + 4 > n)
++        return;
++    std::memcpy(&sv.gain, p + o, 4);
++    o += 4;
++    if (!ru32(vsz) || vsz != sizeof(Spu2Voices::Voice) || o + sizeof(sv.v) > n)
++        return;
++    std::memcpy(&sv.v[0][0], p + o, sizeof(sv.v));
++    sv.on = on != 0;
++}
++
++
 +
  namespace ps2x::iop::detail
  {
      namespace
-@@ -123,6 +1003,8 @@ namespace ps2x::iop::detail
+@@ -19,10 +1040,101 @@ namespace ps2x::iop::detail
+         }
+     }
+ 
++    namespace
++    {
++        IopMemory *g_ssIop = nullptr;
++        void (*g_ssIopPack)(IopMemory *, std::vector<uint8_t> &) = nullptr;
++        void (*g_ssIopApply)(IopMemory *, const uint8_t *, size_t) = nullptr;
++    }
++
+     IopMemory::IopMemory()
+         : m_ram(RamSize), m_owned(RamSize), m_scratch(ScratchSize)
+     {
+         reset();
++        g_ssIop = this;
++        g_ssIopPack = [](IopMemory *self, std::vector<uint8_t> &b) {
++            auto au32 = [&](uint32_t v) {
++                const auto *p = reinterpret_cast<const uint8_t *>(&v);
++                b.insert(b.end(), p, p + 4);
++            };
++            auto au64 = [&](uint64_t v) {
++                const auto *p = reinterpret_cast<const uint8_t *>(&v);
++                b.insert(b.end(), p, p + 8);
++            };
++            au32(1u);
++            au32(self->m_interruptStatus);
++            au32(self->m_interruptMask);
++            au32(self->m_interruptControl);
++            au32(self->m_heapCursor);
++            au32(static_cast<uint32_t>(self->m_scratch.size()));
++            b.insert(b.end(), self->m_scratch.begin(), self->m_scratch.end());
++            au32(static_cast<uint32_t>(self->m_hardware.size()));
++            for (const auto &[addr, val] : self->m_hardware)
++            {
++                au32(addr);
++                au32(val);
++            }
++            if (self->m_dmaStart)
++            {
++                au32(1u);
++                au32(static_cast<uint32_t>(self->m_dmaStart->irq));
++                au64(self->m_dmaStart->delayCycles);
++            }
++            else
++                au32(0u);
++        };
++        g_ssIopApply = [](IopMemory *self, const uint8_t *p, size_t n) {
++            size_t o = 0;
++            auto ru32 = [&](uint32_t &v) -> bool {
++                if (o + 4 > n)
++                    return false;
++                std::memcpy(&v, p + o, 4);
++                o += 4;
++                return true;
++            };
++            auto ru64 = [&](uint64_t &v) -> bool {
++                if (o + 8 > n)
++                    return false;
++                std::memcpy(&v, p + o, 8);
++                o += 8;
++                return true;
++            };
++            uint32_t layout = 0, irqS = 0, irqM = 0, irqC = 0, heap = 0, scrN = 0, hwN = 0, hasDma = 0;
++            if (!ru32(layout) || layout != 1u || !ru32(irqS) || !ru32(irqM) || !ru32(irqC) || !ru32(heap) ||
++                !ru32(scrN))
++                return;
++            if (o + scrN > n)
++                return;
++            if (scrN == self->m_scratch.size())
++                std::memcpy(self->m_scratch.data(), p + o, scrN);
++            o += scrN;
++            if (!ru32(hwN))
++                return;
++            self->m_hardware.clear();
++            for (uint32_t i = 0; i < hwN; ++i)
++            {
++                uint32_t addr = 0, val = 0;
++                if (!ru32(addr) || !ru32(val))
++                    return;
++                self->m_hardware[addr] = val;
++            }
++            if (!ru32(hasDma))
++                return;
++            if (hasDma)
++            {
++                uint32_t irq = 0;
++                uint64_t delay = 0;
++                if (!ru32(irq) || !ru64(delay))
++                    return;
++                self->m_dmaStart = IopMemory::DmaStart{static_cast<int>(irq), delay};
++            }
++            else
++                self->m_dmaStart.reset();
++            self->m_interruptStatus = irqS;
++            self->m_interruptMask = irqM;
++            self->m_interruptControl = irqC & 1u;
++            self->m_heapCursor = heap;
++        };
+     }
+ 
+     void IopMemory::reset()
+@@ -123,6 +1235,8 @@ namespace ps2x::iop::detail
          }
          write8(address, static_cast<uint8_t>(value));
          write8(address + 1u, static_cast<uint8_t>(value >> 8u));
@@ -1093,7 +1560,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da636
      }
  
      void IopMemory::write32(uint32_t address, uint32_t value)
-@@ -142,6 +1024,12 @@ namespace ps2x::iop::detail
+@@ -142,6 +1256,12 @@ namespace ps2x::iop::detail
          if ((phys & 3u) == 0u)
          {
              writeHardware32(phys, value);
@@ -1106,7 +1573,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da636
              return;
          }
          write8(address, static_cast<uint8_t>(value));
-@@ -247,6 +1135,29 @@ namespace ps2x::iop::detail
+@@ -247,6 +1367,29 @@ namespace ps2x::iop::detail
          }
  
          m_hardware[address] = value;
@@ -1136,7 +1603,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da636
          if ((address != kDmaSpu0Chcr && address != kDmaSpu1Chcr) || (value & kDmaStart) == 0u)
              return;
  
-@@ -269,10 +1180,87 @@ namespace ps2x::iop::detail
+@@ -269,10 +1412,87 @@ namespace ps2x::iop::detail
          const uint32_t wordsPerBlock = std::max<uint32_t>(blockControl & 0xFFFFu, 1u);
          const uint32_t blockCount = std::max<uint32_t>(blockControl >> 16u, 1u);
          const uint64_t transferWords = static_cast<uint64_t>(wordsPerBlock) * blockCount;
@@ -1228,6 +1695,27 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..adf15e6879661756d881cf5cce0da636
      }
  
      std::optional<IopMemory::DmaStart> IopMemory::takeDmaStart() noexcept
+@@ -368,4 +1588,20 @@ namespace ps2x::iop::detail
+         }
+         return result;
+     }
++
++    extern "C" void ps2x_ss_store_iophw(const uint8_t *p, size_t n);
++    extern "C" void ps2x_ss_pull_iophw(void)
++    {
++        if (!g_ssIop || !g_ssIopPack)
++            return;
++        std::vector<uint8_t> b;
++        g_ssIopPack(g_ssIop, b);
++        if (!b.empty())
++            ps2x_ss_store_iophw(b.data(), b.size());
++    }
++    extern "C" void ps2x_ss_apply_iophw(const uint8_t *p, size_t n)
++    {
++        if (g_ssIop && g_ssIopApply && p && n)
++            g_ssIopApply(g_ssIop, p, n);
++    }
+ }
 diff --git a/ps2xIOP/src/emulator/core/iop_memory.h b/ps2xIOP/src/emulator/core/iop_memory.h
 index a932a5d87be94287e9df007838db5a0a8932692e..0df41feb74f52872ce01e1bcaf1d7368f41764de 100644
 --- a/ps2xIOP/src/emulator/core/iop_memory.h
