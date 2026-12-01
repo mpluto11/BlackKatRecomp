@@ -415,10 +415,10 @@ index 0000000000000000000000000000000000000000..42fa046e8150a270837769e6eaa68566
 +}
 diff --git a/ps2xRuntime/src/lib/gs/gs_vk_backend.cpp b/ps2xRuntime/src/lib/gs/gs_vk_backend.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..14e296db0e2e4c5c0ea5201121e27c035f3018ab
+index 0000000000000000000000000000000000000000..7cdd03a6fc2b78d7a063019d42dd8746332c6106
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_vk_backend.cpp
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,656 @@
 +// Vulkan GS backend, Phase 3 skeleton (PS2X_GS_BACKEND=vulkan; default renderer stays GL/CPU).
 +//
 +// Stage 0 (this file): instance (+ VK_LAYER_KHRONOS_validation and a debug messenger when PS2X_VK_VALIDATE=1),
@@ -438,6 +438,7 @@ index 0000000000000000000000000000000000000000..14e296db0e2e4c5c0ea5201121e27c03
 +#include <mutex>
 +#include <string>
 +#include <vector>
++#include <atomic>
 +#include <algorithm>
 +#include <chrono>
 +#include <array>
@@ -457,6 +458,7 @@ index 0000000000000000000000000000000000000000..14e296db0e2e4c5c0ea5201121e27c03
 +#endif
 +
 +void ps2xPresTakeSpare(std::vector<uint8_t> &v); // vk20, gs_frontend.cpp
++extern std::atomic<uint64_t> g_ps2xVsyncTick;
 +namespace
 +{
 +    bool envOn(const char *n)
@@ -480,6 +482,9 @@ index 0000000000000000000000000000000000000000..14e296db0e2e4c5c0ea5201121e27c03
 +    }
 +
 +#include "gs_vk_vram.inl"
++
++float g_vkMaxLineWidth = 1.0f;
++int g_vkWideLines = 0;
 +
 +    VkVramMirror *g_ssVkMirror = nullptr;
 +
@@ -578,12 +583,30 @@ index 0000000000000000000000000000000000000000..14e296db0e2e4c5c0ea5201121e27c03
 +            VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
 +            f13.dynamicRendering = VK_TRUE; f13.shaderDemoteToHelperInvocation = VK_TRUE;
 +            f13.synchronization2 = VK_TRUE;
++            VkPhysicalDeviceFeatures supported{};
++            vkGetPhysicalDeviceFeatures(m_phys, &supported);
++            VkPhysicalDeviceFeatures feat{};
++            if (supported.wideLines)
++                feat.wideLines = VK_TRUE;
++            VkPhysicalDeviceLimits limits{};
++            {
++                VkPhysicalDeviceProperties props{};
++                vkGetPhysicalDeviceProperties(m_phys, &props);
++                limits = props.limits;
++            }
 +            VkDeviceCreateInfo dvci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
 +            dvci.pNext = &f13;
 +            dvci.queueCreateInfoCount = 1;
 +            dvci.pQueueCreateInfos = &qci;
++            dvci.pEnabledFeatures = &feat;
 +            if (VkResult r = vkCreateDevice(m_phys, &dvci, nullptr, &m_dev); r != VK_SUCCESS)
 +                return fail("vkCreateDevice", r);
++            // stash line-width cap for 1 GS-pixel lines at scale N (see gs_vk_render.inl)
++            extern float g_vkMaxLineWidth;
++            extern int g_vkWideLines;
++            g_vkWideLines = feat.wideLines ? 1 : 0;
++            g_vkMaxLineWidth = limits.lineWidthRange[1];
++            std::fprintf(stderr, "[gs:vk] wideLines %s (max width %.1f)\n", feat.wideLines ? "on" : "off", limits.lineWidthRange[1]);
 +            vkGetDeviceQueue(m_dev, m_qfam, 0, &m_queue);
 +
 +            VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -1376,10 +1399,10 @@ index 0000000000000000000000000000000000000000..4f0f41808c086852a54442839fe68f93
 +    }
 diff --git a/ps2xRuntime/src/lib/gs/gs_vk_render.inl b/ps2xRuntime/src/lib/gs/gs_vk_render.inl
 new file mode 100644
-index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d349439d4
+index 0000000000000000000000000000000000000000..977f9a6b79ad2b2e37beadc5c094dd977342784d
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_vk_render.inl
-@@ -0,0 +1,1431 @@
+@@ -0,0 +1,1858 @@
 +// Vulkan GS renderer (Phase 3 steps 3-6). Textually #included INSIDE class VkVramMirror (gs_vk_vram.inl) so it
 +// shares the VRAM buffer, LUTs, descriptor set, command buffer and mutex: uploads (compute) and draws (graphics)
 +// are recorded into one command stream in GS event order.
@@ -1387,8 +1410,8 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +//   render target = Vulkan RGBA8 image per FRAME (fbp, fbw, psm) + D32 per ZBUF (zbp, fbw, psm), GENERAL layout
 +//   draws         = GSDrawList batches, vertices expanded on the CPU into a 64 MB ring, textures read in the
 +//                   fragment shader straight from the VRAM buffer (+ CLUT at CBP)
-+// Not yet: render-to-texture (textures only see uploaded data), target <-> VRAM sync, DATE, FB/ZB-only alpha fail,
-+// PABE, AA1, CLD buffering, mipmaps, bilinear.
++// Not yet: target <-> VRAM sync, DATE, FB/ZB-only alpha fail, PABE, AA1, CLD buffering, mipmaps.
++// FBA is a second pass (colorWriteMask A only) so As used for RGB blend is unchanged. Depth is z/2^32 for every zpsm.
 +public:
 +    bool renderOn() const { return m_rOn; }
 +    bool comparing() const { return m_cmpEvery != 0u || m_checkEvery != 0u; }
@@ -1438,6 +1461,7 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +        if (const char *e = std::getenv("PS2X_VK_SEED"); e && e[0] == '0') m_noSeed = true;
 +        if (const char *e = std::getenv("PS2X_VK_XSYNC"); e && e[0] == '0') m_noXsync = true;
 +        if (const char *e = std::getenv("PS2X_VK_ZKEYPSM"); e && e[0] == '1') m_zkeyPsm = true;
++        if (const char *e = std::getenv("PS2X_VK_ZSHARE"); e && e[0] == '1') m_zshare = true;
 +        if (const char *e = std::getenv("PS2X_VK_TRACE")) m_traceFrame = std::strtoull(e, nullptr, 10);
 +        if (const char *e = std::getenv("PS2X_VK_ZFIX"); e && e[0] == '0') m_zfixOff = true;
 +        if (!buffer(kRing, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_ring, m_ringMem, &m_ringMap) ||
@@ -1745,6 +1769,288 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +        std::fclose(fp);
 +        std::fprintf(stderr, "[gs:vk:sprdump] %s dirty %u..%u hi %u\n", path, t.dirtyLo, t.dirtyRows, t.hiRows);
 +    }
++
++    void dump2bc0Locked(RTarget *zt, RTarget *ct, const GSVertex *verts, size_t nverts, float ofx, float ofy)
++    {
++        // Hitch-free: record depth+color copies into a dedicated host buffer and snapshot the
++        // 2bc0 verts. Files are written in dump2bc0FlushLocked() after endFrame waits on the GPU,
++        // so mid-present submitWait cannot stall the EE and throw the camera off the waterline.
++        static const char *pre = std::getenv("PS2X_VK_DUMP2BC0");
++        static int done = 0;
++        static int minF = 0;
++        static int lastF = -999;
++        static int minV = -1;
++        if (!minF)
++        {
++            if (const char *e = std::getenv("PS2X_VK_DUMP2BC0_FRAME")) minF = std::max(1, std::atoi(e));
++            else minF = 200;
++        }
++        if (minV < 0)
++        {
++            minV = 0;
++            if (const char *e = std::getenv("PS2X_DUMP2BC0_VSYNC")) minV = std::max(0, std::atoi(e));
++        }
++        if (!pre || !pre[0] || done >= 12) return;
++        if (minV > 0)
++        {
++            if (::g_ps2xVsyncTick.load(std::memory_order_relaxed) < (uint64_t)minV) return;
++        }
++        else if ((int)m_rFrames < minF) return;
++        if (m_d2pending) return;
++        if (done > 0 && (int)m_rFrames < lastF + 15) return;
++        const uint32_t S = std::max(m_scale, 1u);
++        const uint32_t dw = 640u * S, dh = 448u * S, dBytes = dw * dh * 4u;
++        const uint32_t need = dBytes * 2u + 256u * 256u * S * S * 4u;
++        if (!m_d2buf)
++        {
++            const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++            if (!buffer(std::max(need, 24u * 1024u * 1024u), VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv, m_d2buf, m_d2mem, &m_d2map) || !m_d2map)
++            {
++                std::fprintf(stderr, "[gs:vk:dump2bc0] dedicated buffer alloc failed\n");
++                return;
++            }
++        }
++        endRenderingLocked();
++        ensureBegun();
++        if (zt && zt->img)
++        {
++            VkBufferImageCopy cp{};
++            cp.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
++            cp.imageExtent = {dw, dh, 1};
++            vkCmdCopyImageToBuffer(m_cmd, zt->img, VK_IMAGE_LAYOUT_GENERAL, m_d2buf, 1, &cp);
++        }
++        if (ct && ct->img)
++        {
++            VkBufferImageCopy cp{};
++            cp.bufferOffset = dBytes;
++            cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++            cp.imageExtent = {dw, dh, 1};
++            vkCmdCopyImageToBuffer(m_cmd, ct->img, VK_IMAGE_LAYOUT_GENERAL, m_d2buf, 1, &cp);
++        }
++        uint32_t cw = 0, ch = 0;
++        RTarget *ref = nullptr;
++        for (auto &kv : m_colorT)
++            if ((kv.first & 0x1FFu) == 0x15eu && ((kv.first >> 9) & 0x3Fu) == 4u)
++            { ref = &kv.second; break; }
++        if (ref && ref->img)
++        {
++            cw = std::min(256u, ref->w) * S;
++            ch = std::min(256u, ref->h) * S;
++            VkBufferImageCopy cp{};
++            cp.bufferOffset = dBytes * 2u;
++            cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++            cp.imageExtent = {cw, ch, 1};
++            vkCmdCopyImageToBuffer(m_cmd, ref->img, VK_IMAGE_LAYOUT_GENERAL, m_d2buf, 1, &cp);
++        }
++        barrier(true);
++        m_d2pre = pre;
++        m_d2frame = m_rFrames + 1;
++        m_d2ofx = ofx; m_d2ofy = ofy;
++        m_d2dw = dw; m_d2dh = dh; m_d2S = S; m_d2cw = cw; m_d2ch = ch;
++        m_d2xyz.clear();
++        if (verts && nverts)
++        {
++            m_d2xyz.resize(nverts * 3u);
++            for (size_t i = 0; i < nverts; ++i)
++            {
++                m_d2xyz[i * 3] = verts[i].x;
++                m_d2xyz[i * 3 + 1] = verts[i].y;
++                m_d2xyz[i * 3 + 2] = (float)verts[i].z;
++            }
++        }
++        m_d2pending = true;
++        lastF = (int)m_rFrames;
++        ++done;
++        std::fprintf(stderr, "[gs:vk:dump2bc0] queued f=%llu n=%zu (flush after present, no mid-frame wait)\n",
++                     (unsigned long long)m_d2frame, nverts);
++    }
++
++    void dump2bc0FlushLocked()
++    {
++        if (!m_d2pending || !m_d2map || !m_d2pre) { m_d2pending = false; return; }
++        m_d2pending = false;
++        const uint32_t S = m_d2S, dw = m_d2dw, dh = m_d2dh, dBytes = dw * dh * 4u;
++        const uint8_t *base = static_cast<const uint8_t *>(m_d2map);
++        const char *pre = m_d2pre;
++        const unsigned long long fr = (unsigned long long)m_d2frame;
++        const float ofx = m_d2ofx, ofy = m_d2ofy;
++        char path[512];
++        std::snprintf(path, sizeof(path), "%s_f%llu_depth.ppm", pre, fr);
++        const float *d = reinterpret_cast<const float *>(base);
++        if (FILE *fp = std::fopen(path, "wb"))
++        {
++            const uint32_t ow = 640, oh = 448;
++            std::fprintf(fp, "P6\n%u %u\n255\n", ow, oh);
++            double mn = 1e9, mx = -1e9, sum = 0;
++            uint32_t n = 0;
++            for (uint32_t y = 0; y < oh; ++y)
++                for (uint32_t x = 0; x < ow; ++x)
++                {
++                    const float z = d[(y * S + S / 2u) * dw + (x * S + S / 2u)];
++                    const double zi = std::max(0.0, (double)z * 4294967296.0);
++                    mn = std::min(mn, zi); mx = std::max(mx, zi); sum += zi; ++n;
++                    const int g = (int)std::min(255.0, zi / 256.0);
++                    const uint8_t px[3] = { (uint8_t)g, (uint8_t)g, (uint8_t)g };
++                    std::fwrite(px, 1, 3, fp);
++                }
++            std::fclose(fp);
++            std::fprintf(stderr, "[gs:vk:dump2bc0] %s zint min=%.0f max=%.0f mean=%.0f\n", path, mn, mx, n ? sum / n : 0);
++            uint32_t n16384 = 0, n0 = 0;
++            double bandSum[4] = {}, bandN[4] = {};
++            for (uint32_t y = 0; y < oh; ++y)
++                for (uint32_t x = 0; x < ow; ++x)
++                {
++                    const float z = d[(y * S + S / 2u) * dw + (x * S + S / 2u)];
++                    const double zi = std::max(0.0, (double)z * 4294967296.0);
++                    if (zi == 0) ++n0;
++                    if (zi >= 16383.5 && zi <= 16384.5) ++n16384;
++                    const int b = y < 112 ? 0 : y < 224 ? 1 : y < 336 ? 2 : 3;
++                    bandSum[b] += zi; ++bandN[b];
++                }
++            std::fprintf(stderr, "[gs:vk:dump2bc0] depth n0=%u n16384=%u bands(y0-112/224/336/448) mean=%.0f/%.0f/%.0f/%.0f\n",
++                         n0, n16384,
++                         bandN[0] ? bandSum[0]/bandN[0] : 0, bandN[1] ? bandSum[1]/bandN[1] : 0,
++                         bandN[2] ? bandSum[2]/bandN[2] : 0, bandN[3] ? bandSum[3]/bandN[3] : 0);
++            std::fprintf(stderr, "[gs:vk:dump2bc0] samples");
++            for (uint32_t y : {180u, 220u, 260u, 300u, 340u})
++                for (uint32_t x : {40u, 100u, 160u, 240u, 320u})
++                {
++                    const float z = d[(y * S + S / 2u) * dw + (x * S + S / 2u)];
++                    std::fprintf(stderr, " (%u,%u)=%.0f", x, y, std::max(0.0, (double)z * 4294967296.0));
++                }
++            std::fprintf(stderr, "\n");
++        }
++        std::snprintf(path, sizeof(path), "%s_f%llu_precolor.ppm", pre, fr);
++        if (FILE *fp = std::fopen(path, "wb"))
++        {
++            const uint32_t ow = 640, oh = 448;
++            std::fprintf(fp, "P6\n%u %u\n255\n", ow, oh);
++            const uint8_t *im = base + dBytes;
++            for (uint32_t y = 0; y < oh; ++y)
++                for (uint32_t x = 0; x < ow; ++x)
++                {
++                    const uint8_t *p = im + ((y * S + S / 2u) * dw + (x * S + S / 2u)) * 4u;
++                    std::fwrite(p, 1, 3, fp);
++                }
++            std::fclose(fp);
++            std::fprintf(stderr, "[gs:vk:dump2bc0] %s pre-2bc0 color\n", path);
++        }
++        if (m_d2cw && m_d2ch)
++        {
++            std::snprintf(path, sizeof(path), "%s_f%llu_tex2bc0.ppm", pre, fr);
++            if (FILE *fp = std::fopen(path, "wb"))
++            {
++                const uint32_t ow = m_d2cw / S, oh = m_d2ch / S;
++                std::fprintf(fp, "P6\n%u %u\n255\n", ow, oh);
++                const uint8_t *im = base + dBytes * 2u;
++                const uint32_t cw = m_d2cw;
++                for (uint32_t y = 0; y < oh; ++y)
++                    for (uint32_t x = 0; x < ow; ++x)
++                    {
++                        const uint8_t *p = im + ((y * S + S / 2u) * cw + (x * S + S / 2u)) * 4u;
++                        std::fwrite(p, 1, 3, fp);
++                    }
++                std::fclose(fp);
++                std::fprintf(stderr, "[gs:vk:dump2bc0] %s %ux%u from fbp=15e\n", path, ow, oh);
++            }
++        }
++        if (m_d2xyz.size() >= 9)
++        {
++            const uint32_t ow = 640, oh = 448;
++            auto edge = [](float ax, float ay, float bx, float by, float cx, float cy) {
++                return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
++            };
++            const size_t nverts = m_d2xyz.size() / 3u;
++            const size_t ntri = nverts / 3u;
++            // Cheap: interpolant vs dest at a handful of sample points (no full-frame raster).
++            auto wzAt = [&](float px, float py, float &outZ) -> bool {
++                for (size_t t = 0; t < ntri; ++t)
++                {
++                    const float *a = &m_d2xyz[t * 9], *b = &m_d2xyz[t * 9 + 3], *c = &m_d2xyz[t * 9 + 6];
++                    const float x0 = a[0] - ofx, y0 = a[1] - ofy, z0 = std::min(a[2], 65535.0f);
++                    const float x1 = b[0] - ofx, y1 = b[1] - ofy, z1 = std::min(b[2], 65535.0f);
++                    const float x2 = c[0] - ofx, y2 = c[1] - ofy, z2 = std::min(c[2], 65535.0f);
++                    const float area = edge(x0, y0, x1, y1, x2, y2);
++                    if (std::fabs(area) < 1e-8f) continue;
++                    const float w0 = edge(x1, y1, x2, y2, px, py) / area;
++                    const float w1 = edge(x2, y2, x0, y0, px, py) / area;
++                    const float w2 = edge(x0, y0, x1, y1, px, py) / area;
++                    if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
++                    outZ = w0 * z0 + w1 * z1 + w2 * z2;
++                    return true;
++                }
++                return false;
++            };
++            std::fprintf(stderr, "[gs:vk:dump2bc0] wz/dest");
++            for (uint32_t y : {180u, 220u, 260u, 300u, 340u})
++                for (uint32_t x : {40u, 100u, 160u, 240u, 320u})
++                {
++                    const float zb = d[(y * S + S / 2u) * dw + (x * S + S / 2u)];
++                    const double zi = std::max(0.0, (double)zb * 4294967296.0);
++                    float wz = 0;
++                    if (wzAt((float)x + 0.5f, (float)y + 0.5f, wz))
++                        std::fprintf(stderr, " (%u,%u)wz=%.0f dest=%.0f %s", x, y, (double)wz, zi,
++                                     ((double)wz + 1e-3 >= zi) ? "PASS" : "fail");
++                    else
++                        std::fprintf(stderr, " (%u,%u)nocov dest=%.0f", x, y, zi);
++                }
++            std::fprintf(stderr, "\n");
++            static const bool s_fullZpass = std::getenv("PS2X_VK_DUMP2BC0_ZPASS") != nullptr;
++            if (s_fullZpass)
++            {
++            std::vector<uint8_t> cov(ow * oh * 3u, 0);
++            std::vector<uint8_t> hit(ow * oh, 0);
++            uint32_t pass0 = 0, passG = 0, fail = 0, cover = 0;
++            for (size_t t = 0; t < ntri; ++t)
++            {
++                const float *a = &m_d2xyz[t * 9], *b = &m_d2xyz[t * 9 + 3], *c = &m_d2xyz[t * 9 + 6];
++                const float x0 = a[0] - ofx, y0 = a[1] - ofy, z0 = std::min(a[2], 65535.0f);
++                const float x1 = b[0] - ofx, y1 = b[1] - ofy, z1 = std::min(b[2], 65535.0f);
++                const float x2 = c[0] - ofx, y2 = c[1] - ofy, z2 = std::min(c[2], 65535.0f);
++                const float area = edge(x0, y0, x1, y1, x2, y2);
++                if (std::fabs(area) < 1e-8f) continue;
++                const int xmin = std::max(0, (int)std::floor(std::min({x0, x1, x2})));
++                const int xmax = std::min((int)ow - 1, (int)std::ceil(std::max({x0, x1, x2})));
++                const int ymin = std::max(0, (int)std::floor(std::min({y0, y1, y2})));
++                const int ymax = std::min((int)oh - 1, (int)std::ceil(std::max({y0, y1, y2})));
++                if (xmin > xmax || ymin > ymax) continue;
++                for (int y = ymin; y <= ymax; ++y)
++                    for (int x = xmin; x <= xmax; ++x)
++                    {
++                        const float px = (float)x + 0.5f, py = (float)y + 0.5f;
++                        const float w0 = edge(x1, y1, x2, y2, px, py) / area;
++                        const float w1 = edge(x2, y2, x0, y0, px, py) / area;
++                        const float w2 = edge(x0, y0, x1, y1, px, py) / area;
++                        if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
++                        const float wz = w0 * z0 + w1 * z1 + w2 * z2;
++                        const float zb = d[((uint32_t)y * S + S / 2u) * dw + ((uint32_t)x * S + S / 2u)];
++                        const double zi = std::max(0.0, (double)zb * 4294967296.0);
++                        const bool ge = (double)wz + 1e-3 >= zi;
++                        const size_t i = (size_t)y * ow + (size_t)x;
++                        if (!hit[i]) { hit[i] = 1; ++cover; }
++                        uint8_t *p = &cov[i * 3];
++                        if (ge)
++                        {
++                            if (zi <= 0.5) { p[2] = 255; p[0] = p[1] = 40; ++pass0; }
++                            else { p[0] = 255; p[1] = 30; p[2] = 30; ++passG; }
++                        }
++                        else { p[1] = 180; p[0] = p[2] = 20; ++fail; }
++                    }
++            }
++            std::snprintf(path, sizeof(path), "%s_f%llu_zpass.ppm", pre, fr);
++            if (FILE *fp = std::fopen(path, "wb"))
++            {
++                std::fprintf(fp, "P6\n%u %u\n255\n", ow, oh);
++                std::fwrite(cov.data(), 1, cov.size(), fp);
++                std::fclose(fp);
++            }
++            std::fprintf(stderr, "[gs:vk:dump2bc0] zpass cover=%u passOverGeo=%u passOverZero=%u fail=%u ofxy=%.1f,%.1f ntri=%zu\n",
++                         cover, passG, pass0, fail, ofx, ofy, ntri);
++            }
++        }
++        m_d2xyz.clear();
++    }
++
 +    uint64_t m_sprDumpF = 0;
 +    // nearest blit between images in GENERAL layout (scale changes for write-back / seed)
 +    void scaleBlitLocked(VkImage src, uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh, VkImage dst, uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh)
@@ -2010,9 +2316,9 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +        ba.colorWriteMask = cmask;
 +        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
 +        cb.attachmentCount = 1; cb.pAttachments = &ba;
-+        VkDynamicState dyn[3] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
++        VkDynamicState dyn[4] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_LINE_WIDTH};
 +        VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-+        dy.dynamicStateCount = 3; dy.pDynamicStates = dyn;
++        dy.dynamicStateCount = 4; dy.pDynamicStates = dyn;
 +        const VkFormat cf = VK_FORMAT_R8G8B8A8_UNORM;
 +        VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
 +        ri.colorAttachmentCount = 1; ri.pColorAttachmentFormats = &cf; ri.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
@@ -2024,7 +2330,11 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +        gp.layout = m_gpl;
 +        VkPipeline p = VK_NULL_HANDLE;
 +        if (vkCreateGraphicsPipelines(m_dev, m_pcache, 1, &gp, nullptr, &p) != VK_SUCCESS)
++        {
++            static int s_pf = 0;
++            if (s_pf < 8) { ++s_pf; std::fprintf(stderr, "[gs:vk] pipeline create failed key=%llx (dual-src blend?)\n", (unsigned long long)key); }
 +            p = VK_NULL_HANDLE;
++        }
 +        m_pipes.emplace(key, p);
 +        ++m_rs.pipelines;
 +        return p;
@@ -2084,12 +2394,13 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +            flushTxLocked(false);
 +        }
 +        if (m_traceFrame && m_rFrames + 1 >= m_traceFrame && m_rFrames + 1 < m_traceFrame + 8)
-+            std::fprintf(stderr, "[gs:vk:trace] f%llu fb %x/%u/%x z %x/%x prim %u n%u tme%u fst%u tex %x/%u/%x %ux%u cpsm %x cbp %x tfx%u tcc%u abe%u alpha %llx test %llx fbmsk %x bbox %d,%d-%d,%d sc %u,%u-%u,%u ofs %u,%u v0 %.1f,%.1f s %.3f t %.3f q %.3f uv %u,%u rgba %u,%u,%u,%u z %.0f zm %u\n",
++            std::fprintf(stderr, "[gs:vk:trace] f%llu fb %x/%u/%x z %x/%x prim %u n%u tme%u fst%u tex %x/%u/%x %ux%u cpsm %x cbp %x tfx%u tcc%u abe%u alpha %llx test %llx fbmsk %x bbox %d,%d-%d,%d sc %u,%u-%u,%u ofs %u,%u v0 %.1f,%.1f s %.3f t %.3f q %.3f uv %u,%u rgba %u,%u,%u,%u z %.0f zm %u texa %u,%u aem%u lin%u iip%u\n",
 +                         (unsigned long long)(m_rFrames + 1), c.frame.fbp, c.frame.fbw, c.frame.psm, c.zbuf.zbp, c.zbuf.psm, (unsigned)type, (unsigned)b.primCount, (unsigned)st.prim.tme, (unsigned)st.prim.fst,
 +                         c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, st.textureWidth, st.textureHeight, c.tex0.cpsm, c.tex0.cbp, (unsigned)c.tex0.tfx, (unsigned)c.tex0.tcc, (unsigned)st.prim.abe,
 +                         (unsigned long long)c.alpha, (unsigned long long)c.test, c.frame.fbmsk, b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3],
 +                         c.scissor.x0, c.scissor.y0, c.scissor.x1, c.scissor.y1, c.xyoffset.ofx >> 4, c.xyoffset.ofy >> 4,
-+                         verts[0].x, verts[0].y, verts[0].s, verts[0].t, verts[0].q, verts[0].u, verts[0].v, verts[0].r, verts[0].g, verts[0].b, verts[0].a, (double)verts[0].z, (unsigned)c.zbuf.zmask);
++                         verts[0].x, verts[0].y, verts[0].s, verts[0].t, verts[0].q, verts[0].u, verts[0].v, verts[0].r, verts[0].g, verts[0].b, verts[0].a, (double)verts[0].z, (unsigned)c.zbuf.zmask,
++                         (unsigned)st.texa.ta0, (unsigned)st.texa.ta1, st.texa.aem ? 1u : 0u, st.linearFilter ? 1u : 0u, st.prim.iip ? 1u : 0u);
 +            if (m_traceFrame && m_rFrames + 1 >= m_traceFrame && m_rFrames + 1 < m_traceFrame + 8 && b.primCount * b.vertsPerPrim > 1u)
 +                std::fprintf(stderr, "[gs:vk:trace]   v1 %.1f,%.1f uv %u,%u st %.3f,%.3f\n", verts[1].x, verts[1].y, verts[1].u, verts[1].v, verts[1].s, verts[1].t);
 +        {   // debug: PS2X_VK_SKIPA=<alpha hex> / PS2X_VK_SKIPT=<tbp hex> drop matching draws (bisecting a pass)
@@ -2100,6 +2411,65 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +                             (unsigned long long)c.clamp, (unsigned long long)c.tex1, (unsigned long long)c.miptbp1, (unsigned long long)c.fba,
 +                             (unsigned long long)st.dthe, (unsigned long long)st.colclamp, (unsigned)st.pabe, (unsigned)st.prim.iip, (unsigned)st.prim.fge, st.textureWidth, st.textureHeight);
 +            if ((sa >= 0 && (long long)c.alpha == sa) || (stb >= 0 && st.prim.tme && (long long)c.tex0.tbp0 == stb)) { ++m_rs.skipped; return; }
++        }
++        {   // debug: PS2X_VK_DRAWLOG=1 prints each unique GS draw state once, plus a 5s summary
++            static const bool s_dlog = [] { const char *e = std::getenv("PS2X_VK_DRAWLOG"); return e && e[0] && e[0] != '0'; }();
++            if (s_dlog)
++            {
++                const uint64_t tes = c.test;
++                const unsigned ate = unsigned(tes & 1u), atst = unsigned((tes >> 1) & 7u), aref = unsigned((tes >> 4) & 0xFFu);
++                const unsigned afail = unsigned((tes >> 12) & 3u), date = unsigned((tes >> 14) & 1u), datm = unsigned((tes >> 15) & 1u);
++                const unsigned zte = unsigned((tes >> 16) & 1u), ztst = unsigned((tes >> 17) & 3u);
++                double z0 = 0, z1 = 0;
++                if (nverts)
++                {
++                    z0 = z1 = verts[0].z;
++                    for (size_t i = 1; i < nverts; ++i) { z0 = std::min(z0, verts[i].z); z1 = std::max(z1, verts[i].z); }
++                }
++                char buf[768];
++                std::snprintf(buf, sizeof(buf),
++                    "tme=%u abe=%u prim=%u fpsm=%u fbp=%x fbw=%u ALPHA=%llx TEST=%llx ATE=%u ATST=%u AREF=%u AFAIL=%u DATE=%u DATM=%u ZTE=%u ZTST=%u FBA=%llx PABE=%u FBMSK=%x ZMSK=%u zbp=%x zpsm=%u z=%.0f..%.0f TEX0 tbp=%x tbw=%u psm=%u tfx=%u tcc=%u cpsm=%u CLAMP=%llx n=%u",
++                    unsigned(st.prim.tme), unsigned(st.prim.abe), unsigned(st.prim.type), unsigned(c.frame.psm),
++                    unsigned(c.frame.fbp), unsigned(c.frame.fbw),
++                    (unsigned long long)c.alpha, (unsigned long long)tes,
++                    ate, atst, aref, afail, date, datm, zte, ztst,
++                    (unsigned long long)c.fba, unsigned(st.pabe), unsigned(c.frame.fbmsk), unsigned(c.zbuf.zmask),
++                    unsigned(c.zbuf.zbp), unsigned(c.zbuf.psm), z0, z1,
++                    unsigned(c.tex0.tbp0), unsigned(c.tex0.tbw), unsigned(c.tex0.psm), unsigned(c.tex0.tfx), unsigned(c.tex0.tcc),
++                    unsigned(c.tex0.cpsm), (unsigned long long)c.clamp, unsigned(b.primCount));
++                // strip trailing n= for uniqueness (count is not part of the state)
++                char key[512];
++                std::snprintf(key, sizeof(key),
++                    "tme=%u abe=%u prim=%u fpsm=%u fbp=%x ALPHA=%llx TEST=%llx FBA=%llx PABE=%u FBMSK=%x ZMSK=%u TEX0 tbp=%x psm=%u tfx=%u tcc=%u CLAMP=%llx",
++                    unsigned(st.prim.tme), unsigned(st.prim.abe), unsigned(st.prim.type), unsigned(c.frame.psm),
++                    unsigned(c.frame.fbp), (unsigned long long)c.alpha, (unsigned long long)tes,
++                    (unsigned long long)c.fba, unsigned(st.pabe), unsigned(c.frame.fbmsk), unsigned(c.zbuf.zmask),
++                    unsigned(c.tex0.tbp0), unsigned(c.tex0.psm), unsigned(c.tex0.tfx), unsigned(c.tex0.tcc),
++                    (unsigned long long)c.clamp);
++                static std::unordered_map<std::string, uint64_t> s_seen;
++                static std::mutex s_mu;
++                static auto s_t0 = std::chrono::steady_clock::now();
++                static auto s_last = s_t0;
++                static uint64_t s_tot = 0, s_date = 0, s_afail = 0, s_fba = 0, s_pabe = 0;
++                std::lock_guard<std::mutex> lk(s_mu);
++                const uint64_t n = ++s_seen[key];
++                ++s_tot;
++                if (date) ++s_date;
++                if (ate && afail) ++s_afail;
++                if (c.fba & 1ull) ++s_fba;
++                if (st.pabe) ++s_pabe;
++                if (n == 1)
++                    std::fprintf(stderr, "[gs:vk:drawlog] %s\n", buf);
++                const auto now = std::chrono::steady_clock::now();
++                if (now - s_last >= std::chrono::seconds(5))
++                {
++                    s_last = now;
++                    std::fprintf(stderr, "[gs:vk:drawlog] summary tot=%llu unique=%zu DATE=%llu AFAIL!=KEEP=%llu FBA=%llu PABE=%llu (%.1fs)\n",
++                                 (unsigned long long)s_tot, s_seen.size(), (unsigned long long)s_date,
++                                 (unsigned long long)s_afail, (unsigned long long)s_fba, (unsigned long long)s_pabe,
++                                 std::chrono::duration<double>(now - s_t0).count());
++                }
++            }
 +        }
 +        if (st.prim.tme && !m_noWb) writeBackOverlapsLocked(c);
 +        if (m_fontValid)
@@ -2121,7 +2491,11 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +        // CT24 shares CT32's colour target. PS2X_VK_ZKEYPSM=1 restores psm-keyed depth.
 +        const uint32_t cpsmKey = (c.frame.psm == GS_PSM_CT24) ? GS_PSM_CT32 : c.frame.psm;
 +        const uint64_t ckey = aliasKey((uint64_t)c.frame.fbp | ((uint64_t)fbw << 9) | ((uint64_t)cpsmKey << 15), false, cOff);
-+        const uint64_t zraw = (uint64_t)c.zbuf.zbp | ((uint64_t)fbw << 9) | (m_zkeyPsm ? ((uint64_t)c.zbuf.psm << 15) : 0ull);
++        // PS2X_VK_ZSHARE=1: key depth by zbp only and use a 1024-wide image, matching the GL
++        // backend. The reflection RTT (fbw=4, z=0 ALWAYS) then updates the left of the main
++        // depth so the next frame's water (tbp 0x2bc0, GEQUAL) can pass on those pixels.
++        const uint64_t zraw = m_zshare ? (uint64_t)c.zbuf.zbp
++            : ((uint64_t)c.zbuf.zbp | ((uint64_t)fbw << 9) | (m_zkeyPsm ? ((uint64_t)c.zbuf.psm << 15) : 0ull));
 +        uint64_t zkey = aliasKey(zraw, true, zOff);
 +        // one viewport serves both attachments: a depth alias at another row offset than the colour would read/write the
 +        // wrong depth rows, so keep depth un-aliased then (PS2X_VK_ZOFF=0 restores the old behaviour)
@@ -2194,8 +2568,12 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +        const uint32_t first = static_cast<uint32_t>(m_ringUsed / (kFloats * 4u));
 +        const float ofx = static_cast<float>(c.xyoffset.ofx >> 4), ofy = static_cast<float>(c.xyoffset.ofy >> 4);
 +        const float tw = static_cast<float>(std::max<uint16_t>(st.textureWidth, 1)), th = static_cast<float>(std::max<uint16_t>(st.textureHeight, 1));
-+        const double zs = (c.zbuf.psm == GS_PSM_Z16 || c.zbuf.psm == GS_PSM_Z16S || c.zbuf.psm == 0x02 || c.zbuf.psm == 0x0A) ? 1.0 / 65536.0
-+                        : (c.zbuf.psm == GS_PSM_Z24 || c.zbuf.psm == 0x01) ? 1.0 / 16777216.0 : 1.0 / 4294967296.0;
++        // Always map vertex Z as clamp(z, zmax)/2^32, matching the GL backend. Depth images are keyed by
++        // address/width only, so a Z32 clear and the Z16S scene at the same ZBP share one D32 target.
++        // Scaling Z16 by 1/65536 put the sea (tex 0x2bc0, z as low as 7) in front of a later Z32 depth
++        // write at z=16384 (16384/2^32), so the reflection covered the shore; GL's common 2^32 scale does not.
++        const uint32_t zfmt = c.zbuf.psm & 0xFu;
++        const double zmax = (zfmt == 1u) ? 16777215.0 : (zfmt == 2u || zfmt == 10u) ? 65535.0 : 4294967295.0;
 +        const float pcen = cls <= 1 ? 0.5f : 0.0f;
 +        size_t o = 0;
 +        // vk20: PS2X_VK_TEXT_FILTER=off|smooth|sharp - at internal scale > 1, nearest-sampled 2D sprites (fst, 1:1-ish texel/pixel,
@@ -2223,7 +2601,7 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +        auto emit = [&](const GSVertex &pv, const GSVertex &cv, float s, float t, float q) {
 +            float *f = out + o;
 +            f[0] = pv.x - ofx + pcen; f[1] = pv.y - ofy + pcen;
-+            f[2] = static_cast<float>(std::min(1.0, std::max(0.0, pv.z * zs))); f[3] = static_cast<float>(cv.fog);
++            f[2] = static_cast<float>(std::min(pv.z, zmax)); f[3] = static_cast<float>(cv.fog); // raw Z; shader writes noperspective FragDepth = clamp(z,zmax)/2^32
 +            f[4] = cv.r; f[5] = cv.g; f[6] = cv.b; f[7] = cv.a;
 +            f[8] = s; f[9] = t; f[10] = q; f[11] = 0.0f;
 +            f[12] = rect[0]; f[13] = rect[1]; f[14] = rect[2]; f[15] = rect[3];
@@ -2297,7 +2675,7 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +        m_ringUsed += ((bytes + 767u) / 768u) * 768u; // 768 = lcm(48, 256)
 +        // targets / render pass
 +        RTarget *ct = target(ckey, W, false);
-+        RTarget *zt = target(zkey, W, true);
++        RTarget *zt = target(zkey, m_zshare ? 1024u : W, true);
 +        if (!ct || !zt) { ++m_rs.skipped; return; }
 +        if (ct->stale) reseedStaleLocked(ckey, *ct);
 +        if (!m_noSeed && !m_noWb && !m_noXsync && (m_curC != ckey || !m_rendering))
@@ -2389,6 +2767,26 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +                    std::fprintf(stderr, "[gs:vk:rtt] f%llu tex %x/%u from target %05llx row %u %ux%u\n", (unsigned long long)(m_rFrames + 1), c.tex0.tbp0, c.tex0.tbw, (unsigned long long)rkey, rowOff, rttCW, rttCH);
 +            }
 +        }
++        if (st.prim.tme && c.tex0.tbp0 == 0x2bc0u)
++        {
++            if (std::getenv("PS2X_VK_DUMP2BC0") && m_rFrames >= 200)
++            {
++                float zmin = 1e30f, zmax = -1e30f, xmin = 1e30f, xmax = -1e30f, ymin = 1e30f, ymax = -1e30f;
++                for (size_t i = 0; i < nverts; ++i)
++                {
++                    zmin = std::min(zmin, (float)verts[i].z); zmax = std::max(zmax, (float)verts[i].z);
++                    xmin = std::min(xmin, (float)verts[i].x); xmax = std::max(xmax, (float)verts[i].x);
++                    ymin = std::min(ymin, (float)verts[i].y); ymax = std::max(ymax, (float)verts[i].y);
++                }
++                const uint64_t tes = c.test;
++                const unsigned zte = unsigned((tes >> 16) & 1u), ztst = unsigned((tes >> 17) & 3u);
++                std::fprintf(stderr, "[gs:vk:dump2bc0] f=%llu n=%u xy=(%.1f..%.1f,%.1f..%.1f) z=(%.0f..%.0f) zte=%u ztst=%u zmsk=%u fbp=%x zbp=%x zpsm=%u\n",
++                             (unsigned long long)(m_rFrames + 1), (unsigned)nverts, xmin, xmax, ymin, ymax, zmin, zmax,
++                             zte, ztst, (unsigned)c.zbuf.zmask, (unsigned)c.frame.fbp,
++                             (unsigned)c.zbuf.zbp, (unsigned)c.zbuf.psm);
++            }
++            dump2bc0Locked(zt, ct, verts, nverts, ofx, ofy);
++        }
 +        ct->lastF = m_rFrames + 1; ++ct->draws; ct->seq = ++m_drawSeq;
 +        if (!m_rendering || m_curC != ckey || m_curZ != zkey || m_curOff != off)
 +        {
@@ -2410,6 +2808,12 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +            m_curOff = off;
 +            VkViewport vpt{0, static_cast<float>(off * m_scale), static_cast<float>(W * m_scale), static_cast<float>(kRows * m_scale), 0.0f, 1.0f};
 +            vkCmdSetViewport(m_cmd, 0, 1, &vpt);
++            {
++                extern float g_vkMaxLineWidth;
++                extern int g_vkWideLines;
++                const float want = (g_vkWideLines && m_scale > 1u) ? std::min(static_cast<float>(m_scale), g_vkMaxLineWidth) : 1.0f;
++                vkCmdSetLineWidth(m_cmd, want);
++            }
 +            VkDeviceSize zero = 0;
 +            vkCmdBindVertexBuffers(m_cmd, 0, 1, &m_ring, &zero);
 +            vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_gpl, 0, 1, &m_set, 0, nullptr);
@@ -2421,7 +2825,9 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +        const bool zte = ((test >> 16) & 1u) != 0u;
 +        VkCompareOp zop = VK_COMPARE_OP_ALWAYS;
 +        static const bool s_noZt = std::getenv("PS2X_VK_NOZTEST") != nullptr; // debug: depth test always passes
++        static const bool s_2bc0zpass = std::getenv("PS2X_VK_2BC0ZPASS") != nullptr; // debug: only the 0x2bc0 water overlay ignores Z
 +        if (zte && !s_noZt) zop = ztst == 0 ? VK_COMPARE_OP_NEVER : ztst == 1 ? VK_COMPARE_OP_ALWAYS : ztst == 2 ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
++        if (s_2bc0zpass && st.prim.tme && c.tex0.tbp0 == 0x2bc0u) zop = VK_COMPARE_OP_ALWAYS;
 +        // GS: ZTE=0 behaves as ZTST=ALWAYS and still writes Z unless ZMSK (PS2X_VK_ZFIX=0 restores the old rule)
 +        const bool zwrite = m_zfixOff ? (!c.zbuf.zmask && zte && ztst != 0) : (!c.zbuf.zmask && !(zte && ztst == 0));
 +        VkBlendOp eq = VK_BLEND_OP_ADD;
@@ -2433,9 +2839,12 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +        uint32_t cmask = 0;
 +        if ((m & 0xFFu) != 0xFFu) cmask |= 1; if ((m & 0xFF00u) != 0xFF00u) cmask |= 2; if ((m & 0xFF0000u) != 0xFF0000u) cmask |= 4;
 +        if ((m & 0xFF000000u) != 0xFF000000u && c.frame.psm == GS_PSM_CT32) cmask |= 8;
++        static const bool s_noFba = std::getenv("PS2X_VK_NOFBA") != nullptr; // debug: skip FBA alpha pass
++        const bool fbaA = !s_noFba && ((c.fba & 1ull) && c.frame.psm == GS_PSM_CT32 && (cmask & 8u) != 0u);
++        const uint32_t cmaskDraw = fbaA ? (cmask & 7u) : cmask; // FBA: RGB first (unmodified As), dest alpha in a second pass
 +        const uint32_t topo = cls == 0 ? 0u : cls == 1 ? 1u : 2u;
 +        const uint64_t pkey = topo | ((uint64_t)(abe ? 1 : 0) << 2) | ((uint64_t)eq << 3) | ((uint64_t)sf << 5) | ((uint64_t)df << 10) |
-+                              ((uint64_t)(zte ? 1 : 0) << 15) | ((uint64_t)zop << 16) | ((uint64_t)(zwrite ? 1 : 0) << 19) | ((uint64_t)cmask << 20);
++                              ((uint64_t)(zte ? 1 : 0) << 15) | ((uint64_t)zop << 16) | ((uint64_t)(zwrite ? 1 : 0) << 19) | ((uint64_t)cmaskDraw << 20);
 +        VkPipeline pipe = pipeline(pkey);
 +        if (!pipe) { ++m_rs.skipped; return; }
 +        if (pipe != m_lastPipe) { vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); m_lastPipe = pipe; }
@@ -2519,6 +2928,7 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +            pc[17] = st.texa.ta0 | (static_cast<uint32_t>(st.texa.ta1) << 8);
 +        }
 +        pc[18] = st.fogR | (static_cast<uint32_t>(st.fogG) << 8) | (static_cast<uint32_t>(st.fogB) << 16);
++        { const float zm = static_cast<float>(zmax); std::memcpy(&pc[22], &zm, 4); } // zmax for gl_FragDepth
 +        if (txOn || txLin) { pc[2] |= 32768u | ((s_txf == 2u && txIdx) ? 65536u : 0u); pc[19] = m_scale; }
 +        if (rttCW) { pc[2] |= 16384u; pc[19] = m_scale; pc[20] = rttCW | (rttCH << 16); } // texture from the scaled RTT copy
 +        if (fontN)
@@ -2530,6 +2940,42 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +        }
 +        vkCmdPushConstants(m_cmd, m_gpl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, pc);
 +        vkCmdDraw(m_cmd, outVerts, 1, first, 0);
++        {   // AFAIL second pass (GL uAtInv): first pass discards fails; here inverted ATE writes them with the right masks
++            static const bool s_noAfail = std::getenv("PS2X_VK_NOAFAIL") != nullptr;
++            const uint32_t afail = (test >> 12) & 3u;
++            if (!s_noAt && !s_noAfail && (test & 1u) && afail != 0u)
++            {
++                uint32_t cmaskF = 0, zwriteF = 0;
++                if (afail == 1u) cmaskF = cmaskDraw;               // FB_ONLY: colour, no Z
++                else if (afail == 2u) zwriteF = zwrite ? 1u : 0u;  // ZB_ONLY: Z, no colour
++                else cmaskF = cmaskDraw & 7u;                      // RGB_ONLY: RGB, no A, no Z
++                if (cmaskF || zwriteF)
++                {
++                    const uint64_t pkeyF = topo | ((uint64_t)((abe && cmaskF) ? 1 : 0) << 2) | ((uint64_t)eq << 3) | ((uint64_t)sf << 5) | ((uint64_t)df << 10) |
++                                          ((uint64_t)(zte ? 1 : 0) << 15) | ((uint64_t)zop << 16) | ((uint64_t)zwriteF << 19) | ((uint64_t)cmaskF << 20);
++                    VkPipeline pipeF = pipeline(pkeyF);
++                    if (pipeF)
++                    {
++                        if (pipeF != m_lastPipe) { vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeF); m_lastPipe = pipeF; }
++                        pc[2] = flags | 1048576u;
++                        vkCmdPushConstants(m_cmd, m_gpl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, pc);
++                        vkCmdDraw(m_cmd, outVerts, 1, first, 0);
++                    }
++                }
++            }
++        }
++        if (fbaA)
++        {   // second pass: write FBA dest alpha only, depth already written, As is not used as a blend factor
++            const uint64_t pkeyA = topo | ((uint64_t)zop << 16) | ((uint64_t)(zte ? 1 : 0) << 15) | (8ull << 20);
++            VkPipeline pipeA = pipeline(pkeyA);
++            if (pipeA)
++            {
++                if (pipeA != m_lastPipe) { vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeA); m_lastPipe = pipeA; }
++                pc[2] = flags | 262144u;
++                vkCmdPushConstants(m_cmd, m_gpl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, pc);
++                vkCmdDraw(m_cmd, outVerts, 1, first, 0);
++            }
++        }
 +        { static const bool s_probe = std::getenv("PS2X_VK_PROBE") != nullptr; static const unsigned long long s_probeN = std::getenv("PS2X_VK_PROBEN") ? std::strtoull(std::getenv("PS2X_VK_PROBEN"), nullptr, 10) : 8ull; if (s_probe && m_traceFrame && m_rFrames + 1 >= m_traceFrame && m_rFrames + 1 < m_traceFrame + s_probeN && (!skyB0 || skyB)) probeLocked(ckey, (uint32_t)b.primCount, c.test); }
 +        if (skyB && s_skyLog) { std::fprintf(stderr, "[gs:vk:sky] f%llu drawn verts %u pipe %p\n", (unsigned long long)(m_rFrames + 1), outVerts, (void *)pipe); if (m_traceFrame) { endRenderingLocked(); spriteDumpLocked("s"); } }
 +        ++m_rs.draws;
@@ -2684,7 +3130,11 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +    uint32_t m_cmpEvery = 0, m_curW = 0, m_curOff = 0;
 +    bool m_noAlias = false, m_noWb = false, m_zfixOff = false;
 +    uint64_t m_traceFrame = 0;
-+    bool m_zkeyPsm = false, m_noClut = false, m_noWb16 = false, m_noSeed = false, m_noXsync = false;
++    bool m_zkeyPsm = false, m_zshare = false, m_noClut = false, m_noWb16 = false, m_noSeed = false, m_noXsync = false;
++    VkBuffer m_d2buf = VK_NULL_HANDLE; VkDeviceMemory m_d2mem = VK_NULL_HANDLE; void *m_d2map = nullptr;
++    bool m_d2pending = false; const char *m_d2pre = nullptr;
++    uint64_t m_d2frame = 0; uint32_t m_d2dw = 0, m_d2dh = 0, m_d2S = 1, m_d2cw = 0, m_d2ch = 0;
++    float m_d2ofx = 0, m_d2ofy = 0; std::vector<float> m_d2xyz;
 +    uint32_t m_clutSlot = 0, m_clutPending = 0, m_clutCbp[2] = {~0u, ~0u};
 +    uint64_t m_clutLoads = 0, m_drawSeq = 0;
 +    uint64_t m_presKey = 0, m_wantKey = 0;
@@ -2813,10 +3263,10 @@ index 0000000000000000000000000000000000000000..9dbbcde5838ea0e51ae53f8ca01d453d
 +    VkPipelineCache m_pcache = VK_NULL_HANDLE;
 diff --git a/ps2xRuntime/src/lib/gs/gs_vk_vram.inl b/ps2xRuntime/src/lib/gs/gs_vk_vram.inl
 new file mode 100644
-index 0000000000000000000000000000000000000000..81ef69f2b19f47a982fd158e351444c690fa394d
+index 0000000000000000000000000000000000000000..e400143e7156ac740b8ef42df9d3a98d4486dbe0
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_vk_vram.inl
-@@ -0,0 +1,1150 @@
+@@ -0,0 +1,1151 @@
 +// Vulkan PS2 VRAM mirror (Phase 3 step 2), #included by gs_vk_backend.cpp inside its anonymous namespace.
 +// 4 MB device-local buffer = GS local memory. Host->local uploads are swizzled on the GPU by gs_vk_swizzle.comp;
 +// an "own" buffer (same size) records which bits were last written by an upload. Draws, clears, local->local
@@ -3161,7 +3611,7 @@ index 0000000000000000000000000000000000000000..81ef69f2b19f47a982fd158e351444c6
 +        ++m_frames;
 +        uint32_t pw = 0, ph = 0, srcW = 0;
 +        static const bool s_syncPres = std::getenv("PS2X_VK_SYNCPRES") && std::getenv("PS2X_VK_SYNCPRES")[0] == '1';
-+        const bool async = m_rOn && !s_syncPres && !m_ssSyncPres && !m_cmpEvery && !m_checkEvery && !std::getenv("PS2X_VK_DUMP");
++        const bool async = m_rOn && !s_syncPres && !m_ssSyncPres && !m_cmpEvery && !m_checkEvery && !m_d2pending && !std::getenv("PS2X_VK_DUMP");
 +        if (m_rOn) { m_presCur = async ? (m_presCur ^ 1u) : 0u; m_pres = m_presB[m_presCur]; m_presMem = m_presMemB[m_presCur]; m_presMap = m_presMapB[m_presCur]; }
 +        const bool havePres = m_rOn && req && frame && vkPix && recordPresentLocked(*frame, *req, pw, ph, srcW);
 +        const bool check = m_checkEvery && ref && (m_frames % m_checkEvery) == 0u;
@@ -3186,6 +3636,7 @@ index 0000000000000000000000000000000000000000..81ef69f2b19f47a982fd158e351444c6
 +        const uint32_t prevW = m_presW, prevH = m_presH;
 +        const void *prevMap = m_presMapB[m_presCur ^ 1u];
 +        if (async) submitAsync(); else submitWait();
++        if (m_d2pending) dump2bc0FlushLocked();
 +        if (async && prevPres) waitSlot(m_slot); // two slots: the previous frame (which wrote prevMap) is in this slot now
 +        m_presHave = havePres; m_presW = pw; m_presH = ph;
 +        m_stageUsed = stageLo();
@@ -3969,10 +4420,10 @@ index 0000000000000000000000000000000000000000..81ef69f2b19f47a982fd158e351444c6
 +#endif
 diff --git a/ps2xRuntime/src/lib/gs/shaders/gs_vk_draw.frag b/ps2xRuntime/src/lib/gs/shaders/gs_vk_draw.frag
 new file mode 100644
-index 0000000000000000000000000000000000000000..c5d3d3a7d7f68a793c9f9cf83ca56d4b760bccf9
+index 0000000000000000000000000000000000000000..4f7de60f2fdf968b8cbb004921c6f037b0f8dbb3
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/shaders/gs_vk_draw.frag
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,253 @@
 +#version 450
 +// GS draw fragment: texture fetched straight from the 4 MB VRAM buffer (swizzle LUTs), CLUT from VRAM at CBP,
 +// TEXA expansion, TFX, fog, alpha test. Output colour 0..1 (=/255), alpha = As/128 (PS2 1.0 = 0x80).
@@ -3980,17 +4431,18 @@ index 0000000000000000000000000000000000000000..c5d3d3a7d7f68a793c9f9cf83ca56d4b
 +layout(std430, binding = 2) readonly buffer Lut { uint lut[]; };
 +layout(binding = 4) uniform sampler2D rtTex; // scaled render-target copy (flags bit 14; pc 19 scale, 20 w|h<<16)
 +layout(binding = 5) uniform sampler2D fontTex; // vk21: vector menu font atlas, R = fill, G = fill + outline (flags bit 17, pc 21)
-+layout(location = 0) in vec4 vColor;
++layout(location = 0) noperspective in vec4 vColor;
 +layout(location = 1) flat in vec4 vColorFlat;
-+layout(location = 2) in vec3 vStq;
-+layout(location = 3) in float vFog;
++layout(location = 2) noperspective in vec3 vStq;
++layout(location = 3) noperspective in float vFog;
 +layout(location = 4) flat in vec4 vRect; // vk20: sprite texel rect (flags bit 15 text filter, bit 16 sharp)
++layout(location = 5) noperspective in float vZ;
 +layout(location = 0) out vec4 outColor;
 +layout(push_constant) uniform PC { uint pc[32]; } p;
 +// pc: 0 W, 1 H, 2 flags, 3 aref, 4 texBaseBits, 5 texPpr, 6 texPw|texPh<<16, 7 texLut, 8 texBits|texShift<<8|kind<<16,
 +//     9 tw|th<<16, 10 clutBaseBits, 11 clutLut, 12 clutBits(16/32), 13 csa, 14 wms|wmt<<2, 15 minu|maxu<<16,
 +//     16 minv|maxv<<16, 17 ta0|ta1<<8, 18 fog rgb
-+// flags: 0 tme, 1 iip, 2 fge, 3 tcc, 4-5 tfx, 6 ate, 7-9 atst, 10-11 afail, 12 aem
++// flags: 0 tme, 1 iip, 2 fge, 3 tcc, 4-5 tfx, 6 ate, 7-9 atst, 10-11 afail, 12 aem, 18 fba, 19 ct16
 +uint readPix(uint baseBits, uint ppr, uint pw, uint ph, uint lutBase, uint x, uint y, uint bits, uint shift)
 +{
 +    uint page = (y / ph) * ppr + (x / pw);
@@ -4125,15 +4577,18 @@ index 0000000000000000000000000000000000000000..c5d3d3a7d7f68a793c9f9cf83ca56d4b
 +}
 +void main()
 +{
++    // GS: Z is interpolated in screen space (noperspective) then compared. pc[22] = zmax for this zpsm.
++    gl_FragDepth = min(max(vZ, 0.0), uintBitsToFloat(p.pc[22])) * (1.0 / 4294967296.0);
++
 +    uint flags = p.pc[2];
 +    vec2 fdx = dFdx(vStq.xy), fdy = dFdy(vStq.xy); // vk21: font atlas LOD (taken in uniform control flow)
 +    vec4 F = ((flags & 2u) != 0u) ? vColor : vColorFlat;
-+    F = floor(F + 0.5);
++    F = floor(F + 0.001); // GL: floor(c + 0.001), not round-nearest
 +    vec4 C = F;
 +    if ((flags & 1u) != 0u)
 +    {
 +        uint tw = p.pc[9] & 0xFFFFu, th = p.pc[9] >> 16;
-+        float q = (vStq.z == 0.0) ? 1.0 : vStq.z;
++        float q = max(abs(vStq.z), 1e-20);
 +        vec4 T;
 +        float fu = vStq.x / q * float(tw), fv = vStq.y / q * float(th);
 +        if ((flags & 131072u) != 0u && vRect.x < -0.5)
@@ -4178,58 +4633,82 @@ index 0000000000000000000000000000000000000000..c5d3d3a7d7f68a793c9f9cf83ca56d4b
 +            T = texel(int(floor(fu)), int(floor(fv)), flags, tw, th);
 +        uint tfx = (flags >> 4) & 3u;
 +        bool tcc = (flags & 8u) != 0u;
-+        if (tfx == 0u) { C.rgb = T.rgb * F.rgb / 128.0; C.a = tcc ? T.a * F.a / 128.0 : F.a; }
-+        else if (tfx == 1u) { C.rgb = T.rgb; C.a = tcc ? T.a : F.a; }
-+        else if (tfx == 2u) { C.rgb = T.rgb * F.rgb / 128.0 + F.a; C.a = tcc ? T.a + F.a : F.a; }
-+        else { C.rgb = T.rgb * F.rgb / 128.0 + F.a; C.a = tcc ? T.a : F.a; }
-+        C = min(floor(C), vec4(255.0));
++        if (tfx == 0u) {
++            C.rgb = floor(T.rgb * F.rgb / 128.0);
++            C.a = tcc ? floor(T.a * F.a / 128.0) : F.a;
++        } else if (tfx == 1u) {
++            C.rgb = T.rgb;
++            C.a = tcc ? T.a : F.a;
++        } else if (tfx == 2u) {
++            C.rgb = floor(T.rgb * F.rgb / 128.0) + F.a;
++            C.a = tcc ? T.a + F.a : F.a;
++        } else {
++            C.rgb = floor(T.rgb * F.rgb / 128.0) + F.a;
++            C.a = tcc ? T.a : F.a;
++        }
++        C = clamp(C, 0.0, 255.0);
 +    }
 +    if ((flags & 4u) != 0u)
 +    {
 +        vec3 fc = vec3(float(p.pc[18] & 255u), float((p.pc[18] >> 8) & 255u), float((p.pc[18] >> 16) & 255u));
-+        float f = clamp(floor(vFog + 0.5), 0.0, 255.0);
-+        C.rgb = floor((f * C.rgb + (255.0 - f) * fc) / 255.0);
++        C.rgb = floor((vFog * C.rgb + (255.0 - vFog) * fc) / 256.0);
 +    }
 +    if ((flags & 64u) != 0u)
 +    {
 +        uint atst = (flags >> 7) & 7u;
-+        float aref = float(p.pc[3]);
-+        bool pass = atst == 1u || (atst == 2u && C.a < aref) || (atst == 3u && C.a <= aref) || (atst == 4u && C.a == aref) ||
-+                    (atst == 5u && C.a >= aref) || (atst == 6u && C.a > aref) || (atst == 7u && C.a != aref);
-+        uint afail = (flags >> 10) & 3u;
-+        if (!pass && (afail == 0u || afail == 2u))
++        int a = int(C.a);
++        int aref = int(p.pc[3]);
++        bool pass = true;
++        if (atst == 0u) pass = false;
++        else if (atst == 2u) pass = a < aref;
++        else if (atst == 3u) pass = a <= aref;
++        else if (atst == 4u) pass = a == aref;
++        else if (atst == 5u) pass = a >= aref;
++        else if (atst == 6u) pass = a > aref;
++        else if (atst == 7u) pass = a != aref;
++        if ((flags & 1048576u) != 0u) pass = !pass; // invert: AFAIL second pass
++        if (!pass)
 +            discard;
 +    }
-+    outColor = vec4(C.rgb / 255.0, C.a / 128.0);
++    float sa = C.a;
++    if ((flags & 262144u) != 0u && sa < 128.0)
++        sa += 128.0; // FBA: OR 0x80 into written dest alpha (alpha-only second pass)
++    if ((flags & 524288u) != 0u)
++        sa = (sa >= 128.0) ? 128.0 : 0.0; // CT16/CT16S: 1-bit alpha
++    outColor = vec4(C.rgb / 255.0, sa / 128.0);
 +}
 diff --git a/ps2xRuntime/src/lib/gs/shaders/gs_vk_draw.vert b/ps2xRuntime/src/lib/gs/shaders/gs_vk_draw.vert
 new file mode 100644
-index 0000000000000000000000000000000000000000..e0c8b7073174fe85607979eebbd9eb28d2346fcf
+index 0000000000000000000000000000000000000000..5d70f88ca3f777025cfe406c215ab16fe140573e
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/shaders/gs_vk_draw.vert
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,28 @@
 +#version 450
-+// GS draw vertex: pixel-space position (XYOFFSET removed), normalized depth, fog, colour (0-255), STQ.
-+layout(location = 0) in vec4 inPos;   // x, y, z(0..1), fog(0..255)
++// GS draw vertex: pixel-space position (XYOFFSET removed), raw integer Z (like the GL backend), fog, colour (0-255), STQ.
++// gl_Position.z is 0 and W is 1 so clip-space depth does not perspectively divide Z; the fragment shader writes
++// gl_FragDepth from a noperspective raw-Z varying (GS interpolates Z in screen space, then tests).
++layout(location = 0) in vec4 inPos;   // x, y, raw Z, fog(0..255)
 +layout(location = 1) in vec4 inColor; // r, g, b, a (0..255)
 +layout(location = 2) in vec4 inStq;   // s, t, q, 0
 +layout(location = 3) in vec4 inRect;  // vk20: sprite texel rect lo.uv, hi.uv (text filter)
 +layout(location = 4) flat out vec4 vRect;
-+layout(location = 0) out vec4 vColor;
++layout(location = 0) noperspective out vec4 vColor;
 +layout(location = 1) flat out vec4 vColorFlat;
-+layout(location = 2) out vec3 vStq;
-+layout(location = 3) out float vFog;
++layout(location = 2) noperspective out vec3 vStq;
++layout(location = 3) noperspective out float vFog;
++layout(location = 5) noperspective out float vZ;
 +layout(push_constant) uniform PC { uint pc[32]; } p;
 +invariant gl_Position; // multi-pass draws (ZTST=ALWAYS then GEQUAL on the same geometry) need bit-identical depth
 +void main()
 +{
 +    vec2 size = vec2(uintBitsToFloat(p.pc[0]), uintBitsToFloat(p.pc[1]));
-+    gl_Position = vec4(inPos.x / size.x * 2.0 - 1.0, inPos.y / size.y * 2.0 - 1.0, inPos.z, 1.0);
++    gl_Position = vec4(inPos.x / size.x * 2.0 - 1.0, inPos.y / size.y * 2.0 - 1.0, 0.0, 1.0);
 +    gl_PointSize = 1.0;
 +    vColor = inColor;
 +    vColorFlat = inColor;
 +    vStq = inStq.xyz;
 +    vFog = inPos.w;
++    vZ = inPos.z;
 +    vRect = inRect;
 +}
 diff --git a/ps2xRuntime/src/lib/gs/shaders/gs_vk_fxaa.comp b/ps2xRuntime/src/lib/gs/shaders/gs_vk_fxaa.comp
