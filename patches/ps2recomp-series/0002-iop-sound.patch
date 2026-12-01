@@ -416,10 +416,10 @@ index 49771024477e7655269f39e2b79c455c0cb693f4..694ea056f7c66d211432f23fcb60de32
      };
  }
 diff --git a/ps2xIOP/src/emulator/core/iop_memory.cpp b/ps2xIOP/src/emulator/core/iop_memory.cpp
-index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b6e95673d 100644
+index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..ba870c30656eb6d19be8d54728332ac6c7a098dc 100644
 --- a/ps2xIOP/src/emulator/core/iop_memory.cpp
 +++ b/ps2xIOP/src/emulator/core/iop_memory.cpp
-@@ -1,8 +1,1029 @@
+@@ -1,8 +1,1097 @@
 +#include <cstdio>
 +#include <cstdlib>
  #include "iop_memory.h"
@@ -465,8 +465,11 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
 +        bool sim = false;
 +        bool declick = true, cubic = true;
 +        float lastL = 0.0f, lastR = 0.0f; // last output frame (declick)
++        // ~5 Hz DC blocker (R = exp(-2*pi*5/48000)); PS2X_SPU2_DCBLOCK=0 disables
++        bool dcBlock = true;
++        float dcX1L = 0.0f, dcX1R = 0.0f, dcY1L = 0.0f, dcY1R = 0.0f;
 +        uint32_t rampIn = 0;
-+        static constexpr uint32_t kRamp = 64;
++        static constexpr uint32_t kRamp = 144; // 3 ms fade-in at 48 kHz
 +        FILE *simWav = nullptr;
 +        uint64_t simFrames = 0;
 +        std::chrono::steady_clock::time_point lastBlock{};
@@ -475,6 +478,12 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
 +        int16_t prevL = 0, prevR = 0;
 +        bool havePrev = false;
 +        uint64_t joinFixes = 0;
++        uint64_t holdFrames = 0;
++        double stepMin = 1.0, stepMax = 1.0;
++        FILE *trace = nullptr;
++        std::chrono::steady_clock::time_point traceLast{};
++        double trStepMin = 1.0, trStepMax = 1.0;
++        std::atomic<uint64_t> cuCalls{0}, cuIop{0};
 +
 +        Spu2Out()
 +        {
@@ -486,6 +495,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
 +            sim = capture && o && o[0] == 's';
 +            outOn = capture && !(o && o[0] == '0');
 +            if (const char *dc = std::getenv("PS2X_SPU2_DECLICK")) declick = dc[0] != '0';
++            if (const char *db = std::getenv("PS2X_SPU2_DCBLOCK")) dcBlock = db[0] != '0';
 +            if (const char *di = std::getenv("PS2X_SPU2_DRIFT_INTERP")) cubic = di[0] != '0';
 +            if (const char *ow = std::getenv("PS2X_SPU2_OUTWAV"); sim && ow && *ow)
 +                simWav = std::fopen(ow, "wb");
@@ -498,8 +508,22 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
 +                    std::fprintf(stderr, "[spu2] WAV capture -> %s (48000 Hz, stereo, s16)\n", w);
 +                }
 +            }
++            if (const char *tr = std::getenv("PS2X_SPU2_TRACE"); tr && *tr)
++            {
++                trace = std::fopen(tr, "w");
++                if (trace)
++                {
++                    std::fprintf(trace, "t_ms,step,stepMin,stepMax,fill,hold,underruns,drops,blocks,cuCalls,cuIopMs\n");
++                    std::fflush(trace);
++                    std::fprintf(stderr, "[spu2] TRACE -> %s\n", tr);
++                }
++            }
 +        }
-+        ~Spu2Out() { if (wav) { patchHeader(); std::fclose(wav); } }
++        ~Spu2Out()
++        {
++            if (wav) { patchHeader(); std::fclose(wav); }
++            if (trace) { std::fflush(trace); std::fclose(trace); }
++        }
 +        void writeHeader()
 +        {
 +            const uint32_t rate = 48000, byteRate = rate * 4, dataBytes = (uint32_t)(wavFrames * 4);
@@ -618,30 +642,37 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
 +            {
 +                const double rms = sqN ? std::sqrt(sumSq / (double)sqN) : 0.0;
 +                const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-+                std::fprintf(stderr, "[spu2] t=%.1f blocks=%llu (%.1f/s avg) rms=%.0f clip=%u kon0=%llu kon1=%llu ring=%u fill=[%u,%u] maxGap=%.1fms step=%.4f underruns=%llu drops=%llu silent=%llu joins=%llu\n",
++                const uint64_t cuN = cuCalls.exchange(0, std::memory_order_relaxed);
++                const uint64_t cuI = cuIop.exchange(0, std::memory_order_relaxed);
++                std::fprintf(stderr, "[spu2] t=%.1f blocks=%llu (%.1f/s avg) rms=%.0f clip=%u kon0=%llu kon1=%llu ring=%u fill=[%u,%u] maxGap=%.1fms step=%.4f stepRng=[%.4f,%.4f] hold=%llu catchup=%llu/%.1fms underruns=%llu drops=%llu silent=%llu joins=%llu\n",
 +                             el, (unsigned long long)blocks, blocks / el, rms, clip, (unsigned long long)konWrites[0], (unsigned long long)konWrites[1],
-+                             wpos.load() - rpos.load(), fillMin == ~0u ? 0u : fillMin, fillMax, maxGapMs, stepSm, (unsigned long long)underruns, (unsigned long long)drops,
++                             wpos.load() - rpos.load(), fillMin == ~0u ? 0u : fillMin, fillMax, maxGapMs, stepSm, stepMin, stepMax,
++                             (unsigned long long)holdFrames, (unsigned long long)cuN, (double)cuI / 36864.0,
++                             (unsigned long long)underruns, (unsigned long long)drops,
 +                             (unsigned long long)silent, (unsigned long long)joinFixes);
 +                joinFixes = 0;
++                holdFrames = 0;
++                stepMin = stepMax = stepSm;
 +                fillMin = ~0u; fillMax = 0; maxGapMs = 0.0;
 +                sumSq = 0.0; sqN = 0; clip = 0;
 +            }
 +        }
 +
-+        // Consumer (host audio thread, single reader). Drift control: reads with a fractional step
-+        // 1 +/- 0.5% steered by the ring fill (target kTarget frames, ~256 ms) and linear
-+        // interpolation, so small clock differences between the emulated 48 kHz ADMA stream and the
-+        // device are absorbed inaudibly. Safety nets: on underrun it plays silence until the ring has
-+        // refilled to kTarget; above kHigh it skips ahead to kTarget (declick). kHigh is only ~43 ms
-+        // above the target so a post-underrun catch-up burst cannot sit at ~15k frames and pin the
-+        // +0.5% cap for tens of seconds (CGR-7).
++        // Consumer (host audio thread, single reader). Pitch is locked to the device
++        // clock (stepSm = 1.0). During an EE slowdown, wall-clock IOP catch-up in
++        // EeScheduler keeps the ring fed at 48 kHz so the output stays at the correct
++        // pitch and tempo. A fill-steered step of 1 +/- 0.5% was the slowdown pitch-warp
++        // (stepSm settled at ~0.998 at 22 fps, and would go to 0.995 as the ring drained).
++        // Safety nets: on short underrun hold the last sample; above kHigh skip ahead to
++        // kTarget (declick). kHigh is only ~43 ms above the target so a post-underrun
++        // catch-up burst cannot sit at ~15k frames for tens of seconds (CGR-7).
 +        static constexpr uint32_t kTarget = 12288, kHigh = 14336;
 +        bool primed = false;
 +        double frac = 0.0, stepSm = 1.0;
 +        // PS2X_SPU2_DRIFT_INTERP (default 1): 4-point Catmull-Rom instead of linear for the drift
 +        // resampler (linear at a step of ~1.000x is a phase-dependent low-pass). PS2X_SPU2_DECLICK
-+        // (default 1): on underrun the last output decays to zero instead of cutting, and after an
-+        // underrun or a kHigh skip the stream crossfades in over kRamp frames.
++        // (default 1): on a long stall the last output decays to zero, and after an underrun,
++        // first prime, or a kHigh skip the stream fades in over kRamp frames (3 ms).
 +        void pull(int16_t *out, uint32_t frames)
 +        {
 +            uint32_t r = rpos.load(std::memory_order_relaxed);
@@ -656,15 +687,16 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
 +            const uint32_t need = cubic ? 2u : 1u;
 +            if (primed)
 +            {
-+                const double err = ((double)avail - (double)kTarget) / (double)kTarget;
-+                // Don't pitch-warp while the ring is draining (EE slower than real time).
-+                // The ±0.5% steer is only for small clock drift around the target fill.
-+                const double want = (avail < kTarget / 2u) ? 1.0 : (1.0 + std::clamp(err * 0.01, -0.005, 0.005));
-+                stepSm += (want - stepSm) * 0.05;
++                // Locked: never steer pitch with fill. IOP wall-clock catch-up keeps the ring fed.
++                stepSm = 1.0;
++                if (stepSm < stepMin) stepMin = stepSm;
++                if (stepSm > stepMax) stepMax = stepSm;
++                if (stepSm < trStepMin) trStepMin = stepSm;
++                if (stepSm > trStepMax) trStepMax = stepSm;
 +                for (; n < frames; ++n)
 +                {
 +                    const uint32_t i0 = (uint32_t)frac;
-+                    if (i0 + need >= avail) { ++underruns; break; }
++                    if (i0 + need >= avail) { ++underruns; if (declick) rampIn = kRamp; break; }
 +                    const float t = (float)(frac - i0);
 +                    float o[2];
 +                    for (int c = 0; c < 2; ++c)
@@ -690,6 +722,14 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
 +                        o[1] = o[1] * (1.0f - g) + lastR * g;
 +                        --rampIn;
 +                    }
++                    if (dcBlock)
++                    {
++                        // y[n] = x[n] - x[n-1] + R*y[n-1], R=exp(-2*pi*5/48000) ~= 0.999345
++                        const float R = 0.999345f;
++                        const float yL = o[0] - dcX1L + R * dcY1L, yR = o[1] - dcX1R + R * dcY1R;
++                        dcX1L = o[0]; dcX1R = o[1]; dcY1L = yL; dcY1R = yR;
++                        o[0] = yL; o[1] = yR;
++                    }
 +                    lastL = std::clamp(o[0], -32768.0f, 32767.0f);
 +                    lastR = std::clamp(o[1], -32768.0f, 32767.0f);
 +                    out[n * 2] = (int16_t)std::lrint(lastL);
@@ -710,6 +750,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
 +                if (n > 0)
 +                    s_hold = 0;
 +                s_hold += (frames - n);
++                holdFrames += (frames - n);
 +                const bool longStall = s_hold > 1920u; // ~40 ms at 48 kHz
 +                for (; n < frames; ++n)
 +                {
@@ -719,6 +760,26 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
 +                    }
 +                    out[n * 2] = (int16_t)std::lrint(lastL);
 +                    out[n * 2 + 1] = (int16_t)std::lrint(lastR);
++                }
++            }
++            if (trace)
++            {
++                const auto now = std::chrono::steady_clock::now();
++                if (traceLast.time_since_epoch().count() == 0)
++                    traceLast = now;
++                if (now - traceLast >= std::chrono::milliseconds(50))
++                {
++                    const double elms = std::chrono::duration<double, std::milli>(now - t0).count();
++                    const uint64_t cuN = cuCalls.load(std::memory_order_relaxed);
++                    const uint64_t cuI = cuIop.load(std::memory_order_relaxed);
++                    std::fprintf(trace, "%.0f,%.6f,%.6f,%.6f,%u,%llu,%llu,%llu,%llu,%llu,%.2f\n",
++                                 elms, stepSm, trStepMin, trStepMax, avail, (unsigned long long)holdFrames,
++                                 (unsigned long long)underruns, (unsigned long long)drops,
++                                 (unsigned long long)blocks, (unsigned long long)cuN,
++                                 (double)cuI / 36864.0);
++                    std::fflush(trace);
++                    traceLast = now;
++                    trStepMin = trStepMax = stepSm;
 +                }
 +            }
 +        }
@@ -1360,6 +1421,12 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
 +    return o.wpos.load(std::memory_order_acquire) - o.rpos.load(std::memory_order_relaxed);
 +}
 +extern "C" uint32_t ps2x_spu2_ring_target() { return Spu2Out::kTarget; }
++extern "C" void ps2x_spu2_note_catchup(uint32_t /*fill*/, uint64_t iopExtra)
++{
++    auto &o = spu2Out();
++    o.cuCalls.fetch_add(1, std::memory_order_relaxed);
++    o.cuIop.fetch_add(iopExtra, std::memory_order_relaxed);
++}
 +
 +extern "C" void ps2x_ss_store_spu2(const uint16_t *hw, size_t count);
 +extern "C" void ps2x_ss_pull_spu2(void)
@@ -1377,23 +1444,24 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
 +    std::memcpy(sv.ram.data(), hw, n * sizeof(uint16_t));
 +    auto &out = spu2Out();
 +    const uint32_t r = out.rpos.load(std::memory_order_relaxed);
-+    for (uint32_t i = 0; i < Spu2Out::kTarget; ++i)
-+    {
-+        const uint32_t k = (r + i) & (Spu2Out::kRing - 1u);
-+        out.ring[k * 2] = 0;
-+        out.ring[k * 2 + 1] = 0;
-+    }
-+    out.wpos.store(r + Spu2Out::kTarget, std::memory_order_release);
++    // Don't pre-roll kTarget (256 ms) of silence: that was the ~0.2 s load-time hitch.
++    // Leave the ring empty and prime on the first real ADMA, then fade in over kRamp.
++    out.wpos.store(r, std::memory_order_release);
 +    out.t0 = std::chrono::steady_clock::now();
 +    out.blocks = 0;
 +    out.fillMin = ~0u;
 +    out.fillMax = 0;
 +    out.maxGapMs = 0.0;
-+    out.primed = true;
++    out.primed = false;
 +    out.frac = 0.0;
 +    out.stepSm = 1.0;
-+    if (out.declick)
-+        out.rampIn = Spu2Out::kRamp;
++    out.stepMin = out.stepMax = 1.0;
++    out.trStepMin = out.trStepMax = 1.0;
++    out.holdFrames = 0;
++    out.havePrev = false;
++    out.lastL = out.lastR = 0.0f;
++    out.dcX1L = out.dcX1R = out.dcY1L = out.dcY1R = 0.0f;
++    out.rampIn = 0;
 +}
 +
 +extern "C" void ps2x_ss_store_spuv(const uint8_t *p, size_t n);
@@ -1449,7 +1517,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
  namespace ps2x::iop::detail
  {
      namespace
-@@ -19,10 +1040,101 @@ namespace ps2x::iop::detail
+@@ -19,10 +1108,101 @@ namespace ps2x::iop::detail
          }
      }
  
@@ -1551,7 +1619,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
      }
  
      void IopMemory::reset()
-@@ -123,6 +1235,8 @@ namespace ps2x::iop::detail
+@@ -123,6 +1303,8 @@ namespace ps2x::iop::detail
          }
          write8(address, static_cast<uint8_t>(value));
          write8(address + 1u, static_cast<uint8_t>(value >> 8u));
@@ -1560,7 +1628,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
      }
  
      void IopMemory::write32(uint32_t address, uint32_t value)
-@@ -142,6 +1256,12 @@ namespace ps2x::iop::detail
+@@ -142,6 +1324,12 @@ namespace ps2x::iop::detail
          if ((phys & 3u) == 0u)
          {
              writeHardware32(phys, value);
@@ -1573,7 +1641,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
              return;
          }
          write8(address, static_cast<uint8_t>(value));
-@@ -247,6 +1367,29 @@ namespace ps2x::iop::detail
+@@ -247,6 +1435,29 @@ namespace ps2x::iop::detail
          }
  
          m_hardware[address] = value;
@@ -1603,7 +1671,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
          if ((address != kDmaSpu0Chcr && address != kDmaSpu1Chcr) || (value & kDmaStart) == 0u)
              return;
  
-@@ -269,10 +1412,87 @@ namespace ps2x::iop::detail
+@@ -269,10 +1480,87 @@ namespace ps2x::iop::detail
          const uint32_t wordsPerBlock = std::max<uint32_t>(blockControl & 0xFFFFu, 1u);
          const uint32_t blockCount = std::max<uint32_t>(blockControl >> 16u, 1u);
          const uint64_t transferWords = static_cast<uint64_t>(wordsPerBlock) * blockCount;
@@ -1695,7 +1763,7 @@ index 25e9b36d1938fe721616bcfaa68fbe540faa1c20..65e19e4a52e9d85b025d1a56bcf6e93b
      }
  
      std::optional<IopMemory::DmaStart> IopMemory::takeDmaStart() noexcept
-@@ -368,4 +1588,20 @@ namespace ps2x::iop::detail
+@@ -368,4 +1656,20 @@ namespace ps2x::iop::detail
          }
          return result;
      }

@@ -20,6 +20,7 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 
+#include <cmath>
 #include <atomic>
 #include <time.h>
 #include <chrono>
@@ -39,7 +40,6 @@ bool ps2xPadLooksXbox();                                                        
 namespace blackkat_prompts
 {
 #include "blackkat_button_prompts.inc"
-
     // BLACKKAT_BUTTON_STYLE=ps2 (default) | xbox | auto (xbox when a non-PlayStation gamepad is connected).
     // The game draws its button prompts from small PSMCT16 textures: four 32x32 face icons (menus, uploaded
     // at boot) and two 64x64 HUD atlases (face buttons; L1/L2/R1/R2), streamed to GS whenever used. They are
@@ -58,6 +58,21 @@ namespace blackkat_prompts
             ps2xTexRepAdd(t.origHash, t.px, static_cast<uint32_t>(t.w) * t.h * 2u, t.name);
     }
 }
+
+// PS2X_SMOOTH=1 (off by default): camera-only present interpolation toward 120 fps.
+// 0x152E60 is the look-at (a1 = eye xyz, a2 = at xyz) called from the camera code at 0x102B18.
+// The hook snapshots the first look-at of each camera update. The host present path
+// (ps2_runtime.cpp) extrapolates yaw/pitch between samples and pans the last raster,
+// with exponential smoothing and an immediate snap on cuts (PS2X_SMOOTH_SNAP_DEG,
+// default 10) and menus/FMVs (4:3 pillarbox, no VU1 3D). PS2X_SMOOTH_TAU (default
+// 1/90 s) is the pan follow time-constant. Pair with BLACKKAT_120FPS=1. This does
+// not change game timing or re-render the GS.
+struct Ps2xSmoothCam { float ex, ey, ez, ax, ay, az; };
+Ps2xSmoothCam g_ps2xSmoothPrev{}, g_ps2xSmoothCurr{};
+std::atomic<uint64_t> g_ps2xSmoothSeq{0};
+std::atomic<double> g_ps2xSmoothTCurr{0}, g_ps2xSmoothTPrev{0};
+int g_ps2xSmoothOn = 0;
+extern std::atomic<uint64_t> g_ps2xVsyncTick;
 
 // Phase 0a draw tagging (PS2X_DRAWTAG=1), defined in the ps2xRuntime library.
 extern "C" void ps2xDrawTagAddRange(uint32_t lo, uint32_t hi, uint32_t id);
@@ -1340,6 +1355,130 @@ namespace
     PS2Runtime::RecompiledFunction g_flOrigVuWait = nullptr, g_flOrigVsPoll = nullptr;
     double g_flVuWaitS = 0.0, g_flVsPollS = 0.0;
     uint32_t g_flHist[8] = {};
+
+    // PS2X_VSYNC_YIELD (default on): replace the 0x188F60 vsync poll's soft 64-bit
+    // divide (FUN_002AD910, ~2k generated lines, ~117k calls/frame in the flip
+    // wait at 0x15B468) with a C++ /100. The cheap poll lets the flip loop's
+    // existing eeCheckpointDue / pace-wait sleep on the host clock instead of
+    // burning the slack in 2AD910 (which was dropping dump_851 to ~28.4 and
+    // hitching 3-vsync frames). Does not sleep in the hook — sleeping would
+    // delay VBlank delivery (0x1019D0 increments 0x330D58) and can pull audio
+    // pitch off 1.0.  PS2X_VSYNC_YIELD=0 uses the original.  =check compares
+    // the fast path to the original for the first 256 calls and logs mismatches.
+    // =charge also advances half a vsync of EE cycles on a 0-return; that cuts
+    // GameThread CPU but bunches 1-vsync / 3-vsync presents, so it is opt-in.
+    enum class VsYieldMode { Off, Fast, Charge, Check };
+    VsYieldMode vsYieldMode()
+    {
+        static const VsYieldMode m = []() {
+            const char *e = std::getenv("PS2X_VSYNC_YIELD");
+            if (e && e[0] == '0' && e[1] == '\0')
+                return VsYieldMode::Off;
+            if (e && std::strcmp(e, "check") == 0)
+                return VsYieldMode::Check;
+            if (e && std::strcmp(e, "charge") == 0)
+                return VsYieldMode::Charge;
+            return VsYieldMode::Fast;
+        }();
+        return m;
+    }
+    static int32_t vsReadS32(uint8_t *rdram, uint32_t addr)
+    {
+        int32_t v = 0;
+        if (const uint8_t *p = getMemPtr(rdram, addr))
+            std::memcpy(&v, p, 4);
+        return v;
+    }
+    static int64_t vsReadS64(uint8_t *rdram, uint32_t addr)
+    {
+        int64_t v = 0;
+        if (const uint8_t *p = getMemPtr(rdram, addr))
+            std::memcpy(&v, p, 8);
+        return v;
+    }
+    static void vsWriteS32(uint8_t *rdram, uint32_t addr, int32_t v)
+    {
+        if (uint8_t *p = getMemPtr(rdram, addr))
+            std::memcpy(p, &v, 4);
+    }
+    // Matches FUN_00188F60: ticks = 2AD910(*(s64*)0x330D58, 100) low 32,
+    // periods = (ticks - last) / vsyncs_per_frame, last keeps the remainder.
+    static int32_t vsPollFast(uint8_t *rdram, int32_t *outPeriods)
+    {
+        int32_t curStored = vsReadS32(rdram, 0x00330D90u);
+        int32_t last = vsReadS32(rdram, 0x00330D8Cu);
+        if (curStored < last)
+        {
+            last = curStored;
+            vsWriteS32(rdram, 0x00330D8Cu, last);
+        }
+        const int64_t time = vsReadS64(rdram, 0x00330D58u);
+        const int32_t ticks32 = static_cast<int32_t>(time / 100);
+        last = vsReadS32(rdram, 0x00330D8Cu);
+        const int32_t vpf = vsReadS32(rdram, 0x00330D88u);
+        vsWriteS32(rdram, 0x00330D90u, ticks32);
+        if (vpf == 0)
+            return -1; // original hits break 0,7; fall back
+        const int32_t periods = (ticks32 - last) / vpf;
+        vsWriteS32(rdram, 0x00330D8Cu, last + periods * vpf);
+        *outPeriods = periods;
+        return 0;
+    }
+    void blackkatVsyncPoll(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const VsYieldMode mode = vsYieldMode();
+        // Mid-function resume (0x188F9C, after jal 2AD910) must run the original:
+        // $ra is the jal return, the real ra is on the stack.
+        if (mode == VsYieldMode::Off || !g_flOrigVsPoll || (ctx->pc != 0u && ctx->pc != 0x00188F60u))
+        {
+            g_flOrigVsPoll(rdram, ctx, runtime);
+            return;
+        }
+        if (mode == VsYieldMode::Check)
+        {
+            static std::atomic<uint32_t> s_left{256};
+            const uint32_t n = s_left.load(std::memory_order_relaxed);
+            if (n > 0 && s_left.fetch_sub(1, std::memory_order_relaxed) > 0)
+            {
+                int32_t d8c = vsReadS32(rdram, 0x00330D8Cu), d90 = vsReadS32(rdram, 0x00330D90u);
+                int32_t periods = 0;
+                const int ok = vsPollFast(rdram, &periods);
+                const int32_t f8c = vsReadS32(rdram, 0x00330D8Cu), f90 = vsReadS32(rdram, 0x00330D90u);
+                vsWriteS32(rdram, 0x00330D8Cu, d8c);
+                vsWriteS32(rdram, 0x00330D90u, d90);
+                g_flOrigVsPoll(rdram, ctx, runtime);
+                const int32_t ov0 = static_cast<int32_t>(getRegU32(ctx, 2));
+                const int32_t o8c = vsReadS32(rdram, 0x00330D8Cu), o90 = vsReadS32(rdram, 0x00330D90u);
+                if (ok != 0 || periods != ov0 || f8c != o8c || f90 != o90)
+                {
+                    static std::atomic<uint32_t> s_mm{0};
+                    const uint32_t mm = ++s_mm;
+                    if (mm <= 8)
+                        std::fprintf(stderr, "[vsync-yield] mismatch #%u fast v0=%d 330D8C=%d 330D90=%d  orig v0=%d 330D8C=%d 330D90=%d time=%lld vpf=%d\n",
+                                     mm, periods, f8c, f90, ov0, o8c, o90,
+                                     static_cast<long long>(vsReadS64(rdram, 0x00330D58u)), vsReadS32(rdram, 0x00330D88u));
+                }
+                if (n == 1)
+                    std::fprintf(stderr, "[vsync-yield] check finished (256 compares)\n");
+                return;
+            }
+        }
+        int32_t periods = 0;
+        if (vsPollFast(rdram, &periods) != 0)
+        {
+            g_flOrigVsPoll(rdram, ctx, runtime);
+            return;
+        }
+        if (periods == 0 && mode == VsYieldMode::Charge)
+        {
+            // Half a 60 Hz vsync in EE cycles (294.912 MHz * 16667 us / 2).
+            // Flip loop at 0x15B468 then hits eeCheckpointDue and can pace-wait.
+            constexpr uint32_t kHalfVblankCyc = static_cast<uint32_t>(16667ull * 294912ull / 1000ull / 2ull);
+            (void)runtime->eeCheckpointDue(kHalfVblankCyc);
+        }
+        SET_GPR_S32(ctx, 2, periods);
+        ctx->pc = getRegU32(ctx, 31);
+    }
     void blackkatFrameLogVuWait(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const auto t0 = std::chrono::steady_clock::now();
@@ -1349,7 +1488,7 @@ namespace
     void blackkatFrameLogVsPoll(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const auto t0 = std::chrono::steady_clock::now();
-        g_flOrigVsPoll(rdram, ctx, runtime);
+        blackkatVsyncPoll(rdram, ctx, runtime);
         g_flVsPollS += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
     void blackkatFrameLogReport()
@@ -1514,6 +1653,104 @@ namespace
         g_origPadRead60(rdram, ctx, runtime);
     }
 
+
+    // ---- Camera smoothing (PS2X_SMOOTH=1) ----------------------------------------------
+    constexpr uint32_t kLookAt = 0x00152E60u;
+    constexpr uint32_t kCamera = 0x00102B18u;
+    PS2Runtime::RecompiledFunction g_origLookAt = nullptr;
+    PS2Runtime::RecompiledFunction g_origCamera = nullptr;
+    thread_local bool g_smoothHavePending = false;
+    thread_local Ps2xSmoothCam g_smoothPending{};
+    // Main view look-at args live at these BSS addresses (lui 0x31 / addiu -0x32A8/-0x3298
+    // in FUN_00102b18). In-game the camera is often entered mid-function (0x1030B0 etc.),
+    // so the 0x102B18 wrapper may never run; commit from look-at itself.
+    constexpr uint32_t kCamEye = 0x0030CD58u, kCamAt = 0x0030CD68u;
+    void smoothCommit(const Ps2xSmoothCam &c)
+    {
+        if (g_ps2xSmoothSeq.load(std::memory_order_relaxed) >= 1u)
+        {
+            const auto &cur = g_ps2xSmoothCurr;
+            if (c.ex == cur.ex && c.ey == cur.ey && c.ez == cur.ez &&
+                c.ax == cur.ax && c.ay == cur.ay && c.az == cur.az)
+                return;
+        }
+        const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        g_ps2xSmoothPrev = g_ps2xSmoothCurr;
+        g_ps2xSmoothCurr = c;
+        g_ps2xSmoothTPrev.store(g_ps2xSmoothTCurr.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        g_ps2xSmoothTCurr.store(now, std::memory_order_relaxed);
+        const uint64_t seq = g_ps2xSmoothSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+        static int s_n = 0;
+        if (s_n < 8)
+        {
+            ++s_n;
+            std::fprintf(stderr, "[smooth] cam #%llu eye=%.2f,%.2f,%.2f at=%.2f,%.2f,%.2f\n",
+                         (unsigned long long)seq, c.ex, c.ey, c.ez, c.ax, c.ay, c.az);
+        }
+    }
+    bool smoothReadVec(uint8_t *rdram, uint32_t addr, float &x, float &y, float &z)
+    {
+        const uint8_t *p = getMemPtr(rdram, addr);
+        if (!p)
+            return false;
+        std::memcpy(&x, p + 0, 4);
+        std::memcpy(&y, p + 4, 4);
+        std::memcpy(&z, p + 8, 4);
+        return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
+    }
+    void blackkatLookAt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t eye = getRegU32(ctx, 5), at = getRegU32(ctx, 6), ra = getRegU32(ctx, 31);
+        if (g_origLookAt)
+            g_origLookAt(rdram, ctx, runtime);
+        auto rd = [&](uint32_t a, float &o) {
+            if (const uint8_t *p = getMemPtr(rdram, a))
+                std::memcpy(&o, p, 4);
+        };
+        Ps2xSmoothCam c{};
+        rd(eye + 0, c.ex); rd(eye + 4, c.ey); rd(eye + 8, c.ez);
+        rd(at + 0, c.ax); rd(at + 4, c.ay); rd(at + 8, c.az);
+        static int s_la = 0;
+        if (s_la < 8)
+        {
+            ++s_la;
+            std::fprintf(stderr, "[smooth] look-at #%d ra=0x%x eye@0x%x=%.2f,%.2f,%.2f at@0x%x=%.2f,%.2f,%.2f\n",
+                         s_la, ra, eye, c.ex, c.ey, c.ez, at, c.ax, c.ay, c.az);
+        }
+        const bool mainCam = (eye == kCamEye && at == kCamAt);
+        const bool camRa = (ra == 0x102CF0u || ra == 0x102E48u || ra == 0x103178u ||
+                            ra == 0x103328u || ra == 0x10339Cu);
+        if (!mainCam && !camRa)
+            return;
+        if (!std::isfinite(c.ex) || !std::isfinite(c.ax))
+            return;
+        // First look-at of this vsync (or of this camera update if the wrapper ran).
+        static uint64_t s_lastTick = ~0ull;
+        const uint64_t tick = g_ps2xVsyncTick.load(std::memory_order_relaxed);
+        if (g_smoothHavePending && tick == s_lastTick)
+            return;
+        s_lastTick = tick;
+        g_smoothPending = c;
+        g_smoothHavePending = true;
+        smoothCommit(c);
+    }
+    void blackkatCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static int s_ca = 0;
+        if (s_ca < 4)
+        {
+            ++s_ca;
+            std::fprintf(stderr, "[smooth] camera wrapper entered #%d\n", s_ca);
+        }
+        g_smoothHavePending = false;
+        if (g_origCamera)
+            g_origCamera(rdram, ctx, runtime);
+        // look-at already commits; this is only a fallback if a mid-function entry
+        // set pending after we cleared it at the start of a rare 0x102B18 entry.
+        if (g_smoothHavePending)
+            smoothCommit(g_smoothPending);
+    }
+
     void applyBlackKatNtscU(PS2Runtime &runtime)
     {
         const bool padOk = runtime.replaceFunction(kScePadPortOpen, &blackkatScePadPortOpen);
@@ -1629,6 +1866,18 @@ namespace
             std::cerr << "[blackkat] widescreen 16:9: perspective@0x1530D8 x-scale " << g_wsXScale << " "
                       << (ok ? "bound" : "FAILED") << ", present aspect " << std::getenv("PS2X_PRESENT_ASPECT") << std::endl;
         }
+        // Vsync poll 0x188F60: fast-path + EE-cycle yield (PS2X_VSYNC_YIELD=0 disables).
+        g_flOrigVsPoll = runtime.lookupFunction(0x00188F60u);
+        const bool vsY = g_flOrigVsPoll && runtime.replaceFunction(0x00188F60u, &blackkatVsyncPoll);
+        {
+            const VsYieldMode m = vsYieldMode();
+            const char *ms = (m == VsYieldMode::Off) ? "off (original)"
+                           : (m == VsYieldMode::Check) ? "check"
+                           : (m == VsYieldMode::Charge) ? "fast-path+cycle-charge (opt-in)"
+                           : "fast-path";
+            std::cerr << "[blackkat] vsync poll@0x188F60 " << (vsY ? "bound" : "FAILED") << " " << ms
+                      << " (PS2X_VSYNC_YIELD=0 disables)" << std::endl;
+        }
         if (const char *fl = std::getenv("BLACKKAT_FRAMELOG"); fl && fl[0] == '1')
         {
             g_flOrigRender = runtime.lookupFunction(0x0015C040u);
@@ -1636,7 +1885,6 @@ namespace
             const bool r = g_flOrigRender && runtime.replaceFunction(0x0015C040u, &blackkatFrameLogRender);
             const bool f = g_flOrigFlip && runtime.replaceFunction(0x0015B3E8u, &blackkatFrameLogFlip);
             g_flOrigVuWait = runtime.lookupFunction(0x00114528u);
-            g_flOrigVsPoll = runtime.lookupFunction(0x00188F60u);
             const bool w = g_flOrigVuWait && runtime.replaceFunction(0x00114528u, &blackkatFrameLogVuWait);
             const bool v = g_flOrigVsPoll && runtime.replaceFunction(0x00188F60u, &blackkatFrameLogVsPoll);
             std::cerr << "[framelog] render@0x15C040 " << (r ? "bound" : "FAILED") << ", flip@0x15B3E8 " << (f ? "bound" : "FAILED")
@@ -1731,6 +1979,18 @@ namespace
                       << ((initOk && eohOk) ? "bound" : "FAILED")
                       << ", callback stacks below 0x" << std::hex << (skipped ? skipped - 0x40000u + 0x10u : 0u)
                       << std::dec << std::endl;
+        }
+
+        if (const char *sm = std::getenv("PS2X_SMOOTH"); sm && sm[0] == '1')
+        {
+            g_ps2xSmoothOn = 1;
+            g_origLookAt = runtime.lookupFunction(kLookAt);
+            g_origCamera = runtime.lookupFunction(kCamera);
+            const bool okL = g_origLookAt && runtime.replaceFunction(kLookAt, &blackkatLookAt);
+            const bool okC = g_origCamera && runtime.replaceFunction(kCamera, &blackkatCamera);
+            std::cerr << "[smooth] camera interpolation on (look-at@0x152E60 " << (okL ? "bound" : "FAILED")
+                      << ", camera@0x102B18 " << (okC ? "bound" : "FAILED")
+                      << "); present warp in the host; set BLACKKAT_120FPS=1 for 120 Hz presents" << std::endl;
         }
     }
 }

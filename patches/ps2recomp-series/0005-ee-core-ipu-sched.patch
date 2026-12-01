@@ -1,5 +1,5 @@
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f1b2762c5 100644
+index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d24491da1dfd 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 @@ -1,6 +1,8 @@
@@ -11,7 +11,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f
  #include "ps2_runtime_macros.h"
  
  #include <algorithm>
-@@ -8,6 +10,58 @@
+@@ -8,6 +10,114 @@
  #include <cstring>
  #include <limits>
  #include <stdexcept>
@@ -24,6 +24,62 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f
 +extern "C" bool ps2x_spu2_out_enabled();
 +extern "C" uint32_t ps2x_spu2_ring_avail();
 +extern "C" uint32_t ps2x_spu2_ring_target();
++extern "C" void ps2x_spu2_note_catchup(uint32_t fill, uint64_t iopExtra);
++
++// CGR-7: keep the IOP/SPU2 on the wall clock so ADMA stays at 48 kHz when the EE
++// falls behind (crab spawn, docking). Count every EE-equivalent cycle actually
++// handed to the IOP, then fill any deficit up to one 30 fps frame per call.
++// Default on; set PS2X_IOP_AUDIO_CATCHUP=0 to disable.
++static uint64_t g_iopEeRan = 0;
++static bool g_iopWallArmed = false;
++static std::chrono::steady_clock::time_point g_iopWall0{};
++
++static void iopNoteRan(uint64_t eeCycles) noexcept
++{
++    g_iopEeRan += eeCycles;
++}
++
++// advanceIopEeCycles is private; the member-pointer must be formed in an
++// EeScheduler method (a friend of PS2Runtime). The helper itself is not a friend.
++using IopAdvanceFn = void (PS2Runtime::*)(uint64_t) noexcept;
++
++static void iopCatchupToWall(PS2Runtime &rt, IopAdvanceFn advance) noexcept
++{
++    static const bool s_catchup = []() {
++        const char *e = std::getenv("PS2X_IOP_AUDIO_CATCHUP");
++        return !(e && e[0] == '0');
++    }();
++    if (!s_catchup || !ps2x_spu2_out_enabled() || !advance)
++        return;
++    const auto now = std::chrono::steady_clock::now();
++    if (!g_iopWallArmed)
++    {
++        g_iopWall0 = now;
++        g_iopWallArmed = true;
++        return;
++    }
++    // Coalesce to 1 ms so accountCycles does not enter the IOP millions of times/s
++    // during a sustained slowdown (the deficit is still paid, just in 1 ms lumps).
++    static std::chrono::steady_clock::time_point lastTry{};
++    if (now - lastTry < std::chrono::milliseconds(1))
++        return;
++    lastTry = now;
++    const double sec = std::chrono::duration<double>(now - g_iopWall0).count();
++    if (sec <= 0.0)
++        return;
++    const uint64_t target = static_cast<uint64_t>(sec * 294912000.0);
++    if (target <= g_iopEeRan)
++        return;
++    uint64_t extra = target - g_iopEeRan;
++    constexpr uint64_t kCap = 294912000ull / 30u; // ~33 ms of EE
++    if (extra > kCap)
++        extra = kCap;
++    if (!extra)
++        return;
++    (rt.*advance)(extra);
++    g_iopEeRan += extra;
++    ps2x_spu2_note_catchup(ps2x_spu2_ring_avail(), extra / 8u);
++}
 +
 +// EE scheduler profiling counters (read by the Black Kat frame log, BLACKKAT_FRAMELOG=1). Written
 +// only by the EE executor thread (plain relaxed load+store, no locked RMW); readable from other threads.
@@ -70,7 +126,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f
  
  namespace
  {
-@@ -354,8 +408,100 @@ void EeScheduler::postEvent(EeEvent event)
+@@ -354,8 +464,100 @@ void EeScheduler::postEvent(EeEvent event)
      m_eventCv.notify_one();
  }
  
@@ -171,7 +227,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f
      accountCycles(cycles);
  
      if (m_checkpointPending.load(std::memory_order_acquire) ||
-@@ -388,12 +534,77 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+@@ -388,12 +590,58 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
      return false;
  }
  
@@ -218,40 +274,21 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f
 +            const uint64_t owed = m_iopCycleDebtBatch;
 +            m_iopCycleDebtBatch = 0u;
 +            m_runtime.advanceIopEeCycles(owed);
++            iopNoteRan(owed);
 +        }
 +    }
 +    else
-+        m_runtime.advanceIopEeCycles(elapsed);
-+    // CGR-7: during a real EE slowdown (e.g. crab spawn at 19–27 fps) SNDDRV/ADMA only
-+    // produce audio as fast as the EE steps the IOP, so the 48 kHz host stream underruns
-+    // and the music stutters. If the output ring is below target, run extra IOP cycles
-+    // (capped) so the mixer can keep filling at 48 kHz. Default on; set
-+    // PS2X_IOP_AUDIO_CATCHUP=0 to disable.
 +    {
-+        static const bool s_catchup = []() {
-+            const char *e = std::getenv("PS2X_IOP_AUDIO_CATCHUP");
-+            return !(e && e[0] == '0');
-+        }();
-+        if (s_catchup && ps2x_spu2_out_enabled())
-+        {
-+            const uint32_t fill = ps2x_spu2_ring_avail();
-+            const uint32_t target = ps2x_spu2_ring_target();
-+            if (fill < target * 3u / 4u)
-+            {
-+                const uint32_t deficit = target - fill;          // stereo frames at 48 kHz
-+                uint64_t iopExtra = static_cast<uint64_t>(deficit) * 768u; // ADMA: 768 IOP cycles/frame
-+                constexpr uint64_t kCap = 36864000ull / 60u;    // 1/60 s of IOP (~16.7 ms)
-+                if (iopExtra > kCap)
-+                    iopExtra = kCap;
-+                if (iopExtra)
-+                    m_runtime.advanceIopEeCycles(iopExtra * 8u); // API is EE cycles
-+            }
-+        }
++        m_runtime.advanceIopEeCycles(elapsed);
++        iopNoteRan(elapsed);
 +    }
++    // CGR-7: run any wall-clock IOP deficit so SPU2/ADMA stay at 48 kHz when the
++    // EE is slower than real time. See iopCatchupToWall.
++    iopCatchupToWall(m_runtime, &PS2Runtime::advanceIopEeCycles);
      if (m_pendingEeTimerInterrupts != 0u)
      {
          m_checkpointPending.store(true, std::memory_order_release);
-@@ -1743,6 +1954,21 @@ void EeScheduler::applyPendingPreemption()
+@@ -1743,6 +1991,21 @@ void EeScheduler::applyPendingPreemption()
  void EeScheduler::processPendingEvents()
  {
      assertExecutor();
@@ -273,7 +310,15 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f
      processDueDeadlines();
      const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
      m_pendingEeTimerInterrupts = 0u;
-@@ -1800,9 +2026,13 @@ void EeScheduler::processDueDeadlines()
+@@ -1777,6 +2040,7 @@ void EeScheduler::processDueDeadlines()
+ {
+     for (;;)
+     {
++        iopCatchupToWall(m_runtime, &PS2Runtime::advanceIopEeCycles);
+         std::vector<ScheduledEvent> due;
+         std::chrono::steady_clock::time_point pacingDeadline{};
+         {
+@@ -1800,9 +2064,13 @@ void EeScheduler::processDueDeadlines()
  
              if (now < pacingDeadline)
              {
@@ -287,7 +332,41 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f
                  if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                  {
                      updateNextDeadline();
-@@ -1878,6 +2108,7 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1821,6 +2089,7 @@ void EeScheduler::processDueDeadlines()
+             m_deadlines.erase(m_deadlines.begin(), firstFuture);
+             updateNextDeadline();
+         }
++        iopCatchupToWall(m_runtime, &PS2Runtime::advanceIopEeCycles);
+ 
+         std::sort(due.begin(), due.end(), [](const ScheduledEvent &left, const ScheduledEvent &right)
+                   {
+@@ -1850,8 +2119,24 @@ void EeScheduler::processDueDeadlines()
+                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
+                               scheduled.hostDeadline + kVBlankDuration,
+                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
++                // PS2X_SLOWDOWN_FPS=<game fps>: stretch the host vblank deadline so the EE
++                // (and the IOP, which is stepped from EE cycles) run slower than wall-clock
++                // time. Used to reproduce audio pitch-warp during an EE-bound slowdown.
++                // The game presents on 2 vsyncs (~30 fps); period = 1/(2*fps).
++                static const auto s_vbHostPeriod = []() {
++                    const char *e = std::getenv("PS2X_SLOWDOWN_FPS");
++                    if (!e || !e[0])
++                        return std::chrono::nanoseconds(kVBlankPeriod);
++                    const double fps = std::atof(e);
++                    if (fps < 1.0 || fps > 59.0)
++                        return std::chrono::nanoseconds(kVBlankPeriod);
++                    const auto ns = static_cast<int64_t>(1e9 / (fps * 2.0) + 0.5);
++                    std::fprintf(stderr, "[ee] PS2X_SLOWDOWN_FPS=%.1f: host vblank period %.2f ms (game ~%.1f fps)\n",
++                                 fps, ns / 1e6, fps);
++                    return std::chrono::nanoseconds(ns);
++                }();
+                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
+-                              scheduled.hostDeadline + kVBlankPeriod,
++                              scheduled.hostDeadline + s_vbHostPeriod,
+                               EeEvent{EeEventType::VBlankStart, 0, 0});
+             }
+             processEvent(scheduled.event);
+@@ -1878,6 +2163,7 @@ void EeScheduler::processEvent(const EeEvent &event)
              m_runtime.memory().gs().csr.fetch_and(~0x2000ull, std::memory_order_acq_rel);
          }
          writeGuestU32(m_vsyncFlagAddress, 1u);
@@ -295,7 +374,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f
          if (m_vsyncTickAddress != 0u)
          {
              const uint32_t physical = m_vsyncTickAddress & 0x1FFFFFFFu;
-@@ -1889,6 +2120,8 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1889,6 +2175,8 @@ void EeScheduler::processEvent(const EeEvent &event)
          m_vsyncFlagAddress = 0u;
          m_vsyncTickAddress = 0u;
          completeVSync(m_vsyncTick);
@@ -304,7 +383,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f
          if (m_gsVSyncCallback != 0u && m_runtime.hasFunction(m_gsVSyncCallback))
          {
              GuestInvocation invocation{};
-@@ -1909,6 +2142,13 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1909,6 +2197,13 @@ void EeScheduler::processEvent(const EeEvent &event)
          dispatchIrq(false, 3u);
          break;
      case EeEventType::Dmac:
@@ -318,7 +397,21 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f
          break;
      case EeEventType::Alarm:
      {
-@@ -2005,8 +2245,12 @@ void EeScheduler::waitForEvent()
+@@ -1996,6 +2291,13 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
+ 
+ void EeScheduler::waitForEvent()
+ {
++    // Unlock happens before this guard runs, so IOP catch-up never holds m_eventMutex.
++    // Form the private member pointer here (EeScheduler is a friend of PS2Runtime).
++    struct IopWallGuard {
++        PS2Runtime &rt;
++        IopAdvanceFn advance;
++        ~IopWallGuard() { iopCatchupToWall(rt, advance); }
++    } iopWall{m_runtime, &PS2Runtime::advanceIopEeCycles};
+     std::unique_lock lock(m_eventMutex);
+     if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
+     {
+@@ -2005,8 +2307,12 @@ void EeScheduler::waitForEvent()
      const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
      if (m_deadlines.empty() && !hasTimerDeadline)
      {
@@ -331,7 +424,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..4bca05ae2e135bf41125ac7d707aef2f
          return;
      }
  
-@@ -2036,13 +2280,18 @@ void EeScheduler::waitForEvent()
+@@ -2036,13 +2342,18 @@ void EeScheduler::waitForEvent()
          }
      }
  
@@ -3771,7 +3864,7 @@ index 8590f1424bd31e23feeb8cd04f6683766043ba8c..521b23ddb42f12e27763840c20ee6ae2
 +    return false;
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7ccf4f70836 100644
+index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba708ef50b 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -7,6 +7,8 @@
@@ -3783,13 +3876,14 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
  #include "Kernel/Stubs/Audio.h"
  #include "Kernel/Stubs/GS.h"
  #include "Kernel/Stubs/MPEG.h"
-@@ -20,12 +22,45 @@
+@@ -20,12 +22,53 @@
  #include <algorithm>
  #include <array>
  #include <cstring>
 +#include <cstdlib>
 +#include <cstdio>
  #include <limits>
++#include <cmath>
  #include <chrono>
  #include <atomic>
  #include <thread>
@@ -3821,6 +3915,13 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
 +    }
 +    std::string s_winShotPath; // PS2X_SHOT_WINDOW
 +}
++std::atomic<uint64_t> g_ps2xVsyncTick{0}; // debug: keyscript v<tick>:... polls this
++
++struct Ps2xSmoothCam { float ex, ey, ez, ax, ay, az; };
++extern Ps2xSmoothCam g_ps2xSmoothPrev, g_ps2xSmoothCurr;
++extern std::atomic<uint64_t> g_ps2xSmoothSeq;
++extern std::atomic<double> g_ps2xSmoothTCurr, g_ps2xSmoothTPrev;
++extern int g_ps2xSmoothOn;
 +#include "ps2_monitor.inl"
 +extern "C" void ps2x_spu2_pull(int16_t *out, uint32_t frames);
 +extern "C" bool ps2x_spu2_out_enabled();
@@ -3829,7 +3930,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
  
  namespace ps2_stubs
  {
-@@ -373,6 +408,7 @@ namespace
+@@ -373,6 +416,7 @@ namespace
      }
  }
  
@@ -3837,7 +3938,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
  static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
  {
      static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
-@@ -401,7 +437,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -401,7 +445,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
          return;
      }
  
@@ -3847,7 +3948,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
      uint32_t width = 0u;
      uint32_t height = 0u;
      uint32_t displayFbp = 0u;
-@@ -414,7 +451,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -414,7 +459,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                     &sourceFbp,
                                                     &usedPreferredDisplaySource))
      {
@@ -3856,7 +3957,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
          UpdateTexture(tex, blank.data);
          UnloadImage(blank);
          outWidth = FB_WIDTH;
-@@ -450,13 +487,35 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -450,13 +495,35 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      s_lastWidth = width;
      s_lastHeight = height;
  
@@ -3895,7 +3996,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
          const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
          for (uint32_t y = 0; y < copyHeight; ++y)
          {
-@@ -668,42 +727,121 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -668,42 +735,121 @@ bool PS2Runtime::syncCoreSubsystems()
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                      { m_gs.processGIFPacket(data, size); });
      m_memory.setGifArbiter(&m_gifArbiter);
@@ -4035,7 +4136,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
      resetIop();
      m_vu0.reset();
      m_vu1.reset();
-@@ -731,10 +869,100 @@ bool PS2Runtime::initialize(const char *title)
+@@ -731,12 +877,117 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
@@ -4138,9 +4239,27 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
 +            }
 +        }
  #endif
-         SetTargetFPS(60);
+-        SetTargetFPS(60);
++        // Host present cap (raylib WaitTime). Default 60. Game logic stays at the guest
++        // vsyncs/frame (30 with the default 2). BLACKKAT_120FPS=1 is 120; PS2X_PRESENT_FPS
++        // can set 0 (uncapped) or any 1..360. Off / unset leaves 60. Does not enable
++        // BLACKKAT_60FPS (that changes guest dt / vsyncs and stays off by default).
++        int presentFps = 60;
++        if (const char *e120 = std::getenv("BLACKKAT_120FPS"); e120 && e120[0] == '1')
++            presentFps = 120;
++        if (const char *eP = std::getenv("PS2X_PRESENT_FPS"); eP && eP[0])
++        {
++            const int v = std::atoi(eP);
++            if (v >= 0 && v <= 360)
++                presentFps = v;
++        }
++        SetTargetFPS(presentFps);
++        if (presentFps != 60)
++            std::fprintf(stderr, "[present] host present cap %d fps (game logic unchanged; BLACKKAT_60FPS stays off)\n", presentFps);
          if (m_debugUiInitCallback)
-@@ -1396,6 +1624,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+         {
+             m_debugUiInitCallback(*this, m_debugUiUserData);
+@@ -1396,6 +1647,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
  
      RecompiledFunction targetFn = lookupFunction(targetPc);
      const uint32_t entryPc = ctx->pc;
@@ -4148,7 +4267,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
      targetFn(rdram, ctx, this);
  
      if (isStopRequested() || ctx->pc == 0u)
-@@ -1403,7 +1632,13 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1403,7 +1655,13 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          return false;
      }
  
@@ -4163,7 +4282,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
      {
          ctx->pc = fallthroughPc;
      }
-@@ -2386,53 +2621,241 @@ void PS2Runtime::run()
+@@ -2386,66 +2644,441 @@ void PS2Runtime::run()
          gameThreadFinished.store(true, std::memory_order_release); });
  
      uint64_t tick = 0;
@@ -4325,6 +4444,50 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
 +            }
 +        }
 +
++        g_ps2xVsyncTick.store(m_eeScheduler->currentVSyncTick(), std::memory_order_relaxed);
++        // PS2X_SHOT_VSYNC="240,480": save the presented frame at those EE vsync ticks (not wall clock).
++        {
++            static std::vector<uint64_t> s_sv;
++            static size_t s_svNext = 0;
++            static std::string s_svPrefix = "shot";
++            static bool s_svInit = false;
++            if (!s_svInit)
++            {
++                s_svInit = true;
++                if (const char *e = std::getenv("PS2X_SHOT_VSYNC"))
++                {
++                    std::stringstream ss(e);
++                    std::string tok;
++                    while (std::getline(ss, tok, ','))
++                        if (!tok.empty())
++                            s_sv.push_back(std::strtoull(tok.c_str(), nullptr, 10));
++                    std::sort(s_sv.begin(), s_sv.end());
++                }
++                if (const char *e = std::getenv("PS2X_SHOT_PREFIX"); e && e[0])
++                    s_svPrefix = e;
++            }
++            if (s_svNext < s_sv.size())
++            {
++                const uint64_t vs = m_eeScheduler->currentVSyncTick();
++                if (vs >= s_sv[s_svNext])
++                {
++                    Image img = LoadImageFromTexture(frameTex);
++                    if (img.data)
++                    {
++                        const int cw = std::min<int>(img.width, static_cast<int>(presentWidth));
++                        const int ch = std::min<int>(img.height, static_cast<int>(presentHeight));
++                        ImageCrop(&img, Rectangle{0.0f, 0.0f, static_cast<float>(cw), static_cast<float>(ch)});
++                        const std::string path = s_svPrefix + "_v" + std::to_string(s_sv[s_svNext]) + ".png";
++                        const bool ok = ExportImage(img, path.c_str());
++                        std::fprintf(stderr, "[shot] %s %dx%d %s vsync=%llu (target %llu)\n", path.c_str(), cw, ch, ok ? "ok" : "FAILED",
++                                     (unsigned long long)vs, (unsigned long long)s_sv[s_svNext]);
++                        UnloadImage(img);
++                    }
++                    ++s_svNext;
++                }
++            }
++        }
++
 +        // PS2X_SHOT="40,48,56": save the presented PS2 frame as PNG at those
 +        // seconds after the first host frame (PS2X_SHOT_PREFIX, default
 +        // "shot", may include a directory that already exists).
@@ -4433,11 +4596,141 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8f1df3a04e296f7001af45c22f77a7cc
 +            dstHeight = srcHeight * scale;
 +        }
          const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
-         const Rectangle dstRect{
+-        const Rectangle dstRect{
++        Rectangle dstRect{
              (screenWidth - dstWidth) * 0.5f,
-@@ -2440,12 +2863,26 @@ void PS2Runtime::run()
+             (screenHeight - dstHeight) * 0.5f,
              dstWidth,
              dstHeight};
++        if (g_ps2xSmoothOn)
++        {
++            // Fallback if the look-at hook never committed: the main camera eye/at live
++            // at 0x30CD58 / 0x30CD68 (see FUN_00102b18 a1/a2). Sample on value change.
++            if (uint8_t *rd = m_memory.getRDRAM())
++            {
++                auto rdf = [&](uint32_t a, float &o) {
++                    std::memcpy(&o, rd + (a & 0x01FFFFFFu), 4);
++                };
++                Ps2xSmoothCam c{};
++                rdf(0x30CD58u, c.ex); rdf(0x30CD5Cu, c.ey); rdf(0x30CD60u, c.ez);
++                rdf(0x30CD68u, c.ax); rdf(0x30CD6Cu, c.ay); rdf(0x30CD70u, c.az);
++                if (std::isfinite(c.ex) && std::isfinite(c.ax) &&
++                    (c.ex != 0.f || c.ey != 0.f || c.ez != 0.f))
++                {
++                    const auto &cur = g_ps2xSmoothCurr;
++                    const bool changed = (c.ex != cur.ex || c.ey != cur.ey || c.ez != cur.ez ||
++                                          c.ax != cur.ax || c.ay != cur.ay || c.az != cur.az);
++                    if (changed)
++                    {
++                        const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++                        g_ps2xSmoothPrev = g_ps2xSmoothCurr;
++                        g_ps2xSmoothCurr = c;
++                        g_ps2xSmoothTPrev.store(g_ps2xSmoothTCurr.load(std::memory_order_relaxed), std::memory_order_relaxed);
++                        g_ps2xSmoothTCurr.store(now, std::memory_order_relaxed);
++                        const uint64_t seq = g_ps2xSmoothSeq.fetch_add(1, std::memory_order_relaxed) + 1;
++                        static int s_mem = 0;
++                        if (s_mem < 8)
++                        {
++                            ++s_mem;
++                            std::fprintf(stderr, "[smooth] mem cam #%llu eye=%.2f,%.2f,%.2f at=%.2f,%.2f,%.2f\n",
++                                         (unsigned long long)seq, c.ex, c.ey, c.ez, c.ax, c.ay, c.az);
++                        }
++                    }
++                }
++            }
++        }
++        if (g_ps2xSmoothOn && g_ps2xSmoothSeq.load(std::memory_order_relaxed) >= 2u)
++        {
++            // Extrapolate the last camera step (prev -> curr) past curr so extra host presents
++            // (BLACKKAT_120FPS=1) follow the look-at. The raster itself stays at curr; this is a
++            // pan, exponentially smoothed, and snapped to zero on cuts and menus/FMVs.
++            const Ps2xSmoothCam a = g_ps2xSmoothPrev, b = g_ps2xSmoothCurr;
++            const double t1 = g_ps2xSmoothTCurr.load(std::memory_order_relaxed);
++            const double t0 = g_ps2xSmoothTPrev.load(std::memory_order_relaxed);
++            const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++            const double dt = std::max(t1 - t0, 1.0 / 60.0);
++            const float alpha = static_cast<float>(std::min(std::max((now - t1) / dt, 0.0), 1.25));
++            auto yaw = [](const Ps2xSmoothCam &c) { return std::atan2(c.ax - c.ex, c.az - c.ez); };
++            auto pit = [](const Ps2xSmoothCam &c) {
++                const float dx = c.ax - c.ex, dy = c.ay - c.ey, dz = c.az - c.ez;
++                return std::atan2(dy, std::sqrt(dx * dx + dz * dz) + 1e-8f);
++            };
++            float dyaw = yaw(b) - yaw(a), dpitch = pit(b) - pit(a);
++            while (dyaw > 3.14159265f) dyaw -= 6.2831853f;
++            while (dyaw < -3.14159265f) dyaw += 6.2831853f;
++            static const float s_hfov = []() {
++                const char *e = std::getenv("PS2X_SMOOTH_HFOV");
++                const float v = e ? std::strtof(e, nullptr) : 70.0f; // ~16:9 hor+ of a 4:3 52° v-fov
++                return (v > 10.0f && v < 170.0f) ? v * (3.14159265f / 180.0f) : 70.0f * (3.14159265f / 180.0f);
++            }();
++            const float px = (dstWidth * 0.5f) / std::tan(s_hfov * 0.5f);
++            const float py = (dstHeight * 0.5f) / std::tan(s_hfov * 0.5f * (dstHeight / std::max(dstWidth, 1.0f)));
++            // Snap on menus/FMVs: g_ps2xPresentAspectDyn is the 4:3 pillarbox value when
++            // there has been no VU1 3D (gs_wshud.inl). Do not pan a 2D frame.
++            const bool menu = dynAspect > 0.0f;
++            static const float s_snapDeg = []() {
++                const char *e = std::getenv("PS2X_SMOOTH_SNAP_DEG");
++                const float v = e ? std::strtof(e, nullptr) : 10.0f;
++                return (v > 0.5f && v < 90.0f) ? v : 10.0f;
++            }();
++            const float snapRad = s_snapDeg * (3.14159265f / 180.0f);
++            const float dex = b.ex - a.ex, dey = b.ey - a.ey, dez = b.ez - a.ez;
++            const float eyeJump = std::sqrt(dex * dex + dey * dey + dez * dez);
++            const float lx = b.ax - b.ex, ly = b.ay - b.ey, lz = b.az - b.ez;
++            const float lookLen = std::sqrt(lx * lx + ly * ly + lz * lz) + 1e-3f;
++            const bool stale = (now - t1) > 0.25;
++            const bool cut = menu || stale ||
++                             std::fabs(dyaw) > snapRad || std::fabs(dpitch) > snapRad ||
++                             eyeJump > 0.5f * lookLen;
++            float targetX = 0.0f, targetY = 0.0f;
++            if (!cut)
++            {
++                // Hold at the predicted pose, but do not overshoot past one step.
++                const float aClamped = std::min(alpha, 1.0f);
++                targetX = -dyaw * aClamped * px;
++                targetY = dpitch * aClamped * py;
++            }
++            // Exponential smoothing so a new game frame does not snap the picture
++            // back to a zero offset (the old sawtooth pan). PS2X_SMOOTH_TAU default 1/90 s.
++            static const float s_tau = []() {
++                const char *e = std::getenv("PS2X_SMOOTH_TAU");
++                const float v = e ? std::strtof(e, nullptr) : (1.0f / 90.0f);
++                return (v > 0.001f && v < 0.2f) ? v : (1.0f / 90.0f);
++            }();
++            static float s_dx = 0.0f, s_dy = 0.0f;
++            static double s_tPan = 0.0;
++            const double pdt = (s_tPan > 0.0) ? std::min(std::max(now - s_tPan, 0.0), 0.05) : (1.0 / 120.0);
++            s_tPan = now;
++            if (cut)
++            {
++                s_dx = 0.0f;
++                s_dy = 0.0f;
++            }
++            else
++            {
++                const float k = 1.0f - std::exp(static_cast<float>(-pdt / static_cast<double>(s_tau)));
++                s_dx += (targetX - s_dx) * k;
++                s_dy += (targetY - s_dy) * k;
++            }
++            dstRect.x += s_dx;
++            dstRect.y += s_dy;
++            static int s_sl = 0;
++            static const int s_slMax = []() {
++                const char *e = std::getenv("PS2X_SMOOTH_LOG");
++                if (!e || !e[0]) return 8;
++                const int n = std::atoi(e);
++                return n <= 1 ? 10000 : n; // =1 means "all"
++            }();
++            if (s_sl < s_slMax && (cut || (dyaw * dyaw + dpitch * dpitch) > 1e-10f || s_dx * s_dx + s_dy * s_dy > 0.25f))
++            {
++                ++s_sl;
++                std::fprintf(stderr, "[smooth] present pan dyaw=%.3f deg alpha=%.2f dx=%.2f dy=%.2f%s%s%s\n",
++                             dyaw * (180.0f / 3.14159265f), alpha, s_dx, s_dy,
++                             menu ? " SNAP-menu" : "",
++                             (!menu && cut) ? " SNAP-cut" : "",
++                             stale && !menu ? " stale" : "");
++            }
++        }
          DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
 +        if (!s_winShotPath.empty() && winFbW > 0 && winFbH > 0)
 +        {

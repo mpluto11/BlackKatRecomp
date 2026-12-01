@@ -32,8 +32,38 @@
 #include <cstring>
 #include <pthread.h>
 
+// Clang/GCC PGO normally dumps via atexit, but this process finishes with
+// std::_Exit (skips atexit) and training runs are stopped with SIGTERM.
+// Flush explicitly so tools/pgo.sh can collect .profraw / .gcda. Weak
+// symbols keep non-PGO builds unchanged.
+extern "C" int __llvm_profile_write_file(void) __attribute__((weak));
+extern "C" void __gcov_dump(void) __attribute__((weak));
+
 namespace
 {
+    void writePgoProfile()
+    {
+        if (__llvm_profile_write_file)
+            __llvm_profile_write_file();
+        if (__gcov_dump)
+            __gcov_dump();
+    }
+
+    void pgoSignalFlush(int sig)
+    {
+        writePgoProfile();
+        std::_Exit((sig == SIGINT || sig == SIGTERM) ? 0 : 128 + sig);
+    }
+
+    void installPgoSignalFlush()
+    {
+        struct sigaction sa{};
+        sa.sa_handler = pgoSignalFlush;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, nullptr);
+        sigaction(SIGTERM, &sa, nullptr);
+    }
+
     std::filesystem::path guestElfPath(int argc, char *argv[])
     {
         if (argc >= 2 && argv[1] != nullptr && argv[1][0] != '\0')
@@ -365,12 +395,13 @@ static int blackkatKeyCode(const std::string &t)
             return kv.second;
     return 0;
 }
+extern std::atomic<uint64_t> g_ps2xVsyncTick;
 static void blackkatStartKeyScript()
 {
     const char *e = std::getenv("BLACKKAT_KEYSCRIPT");
     if (!e || !e[0])
         return;
-    struct Step { int at; std::vector<int> keys; int hold; };
+    struct Step { int at; std::vector<int> keys; int hold; bool vsync; };
     std::vector<Step> steps;
     std::stringstream ss(e);
     std::string item;
@@ -379,7 +410,8 @@ static void blackkatStartKeyScript()
         const size_t a = item.find(':'), b = item.rfind(':');
         if (a == std::string::npos || b == a)
             continue;
-        Step st{std::atoi(item.substr(0, a).c_str()), {}, std::atoi(item.substr(b + 1).c_str())};
+        const bool vs = item[0] == 'v' || item[0] == 'V';
+        Step st{std::atoi(item.substr(vs ? 1 : 0, a - (vs ? 1 : 0)).c_str()), {}, std::atoi(item.substr(b + 1).c_str()), vs};
         std::stringstream ks(item.substr(a + 1, b - a - 1));
         std::string k;
         while (std::getline(ks, k, '+'))
@@ -388,7 +420,7 @@ static void blackkatStartKeyScript()
         if (!st.keys.empty())
             steps.push_back(st);
     }
-    std::sort(steps.begin(), steps.end(), [](const Step &x, const Step &y) { return x.at < y.at; });
+    std::sort(steps.begin(), steps.end(), [](const Step &x, const Step &y) { return x.vsync != y.vsync ? x.vsync < y.vsync : x.at < y.at; });
     const auto t0 = std::chrono::steady_clock::now();
     std::thread([steps, t0]()
                 {
@@ -401,8 +433,17 @@ static void blackkatStartKeyScript()
         if (!cb) { std::cerr << "[keyscript] no raylib key callback" << std::endl; return; }
         for (const Step &st : steps)
         {
-            std::this_thread::sleep_until(t0 + std::chrono::milliseconds(st.at));
-            std::cerr << "[keyscript] t=" << st.at << " press";
+            if (st.vsync)
+            {
+                while (g_ps2xVsyncTick.load(std::memory_order_relaxed) < static_cast<uint64_t>(st.at))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::cerr << "[keyscript] vsync=" << g_ps2xVsyncTick.load(std::memory_order_relaxed) << " (target " << st.at << ") press";
+            }
+            else
+            {
+                std::this_thread::sleep_until(t0 + std::chrono::milliseconds(st.at));
+                std::cerr << "[keyscript] t=" << st.at << " press";
+            }
             for (int k : st.keys) { std::cerr << " " << k; cb(win, k, 0, 1, 0); }
             std::cerr << std::endl;
             std::this_thread::sleep_for(std::chrono::milliseconds(st.hold));
@@ -467,6 +508,7 @@ static void blackkatStartFakeKeys()
 int main(int argc, char *argv[])
 {
     setupTerminateLogger();
+    installPgoSignalFlush();
     startProfiler();
     startThreadProf();
 
@@ -650,6 +692,7 @@ int main(int argc, char *argv[])
         }
 
         runtime.run();
+        writePgoProfile();
         std::cout.flush();
         std::cerr.flush();
         std::_Exit(0);
@@ -663,6 +706,7 @@ int main(int argc, char *argv[])
         std::cerr << "[blackkat] fatal exception: unknown" << std::endl;
     }
 
+    writePgoProfile();
     std::cout.flush();
     std::cerr.flush();
     std::_Exit(1);

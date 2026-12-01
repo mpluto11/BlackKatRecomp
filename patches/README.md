@@ -9,11 +9,11 @@ built and tested with. Each patch owns a set of files; no file appears in two pa
 | Patch | Files |
 |---|---|
 | `0001-recompiler-codegen.patch` | `control_flow_emitter.cpp` (REGIMM 64-bit branches), `ps2_runtime_macros.h` |
-| `0002-iop-sound.patch` | IOP emulator/kernel/memory (SPU2 ADMA output, hardware voices, Gaussian interpolation, native SNDDRV mixer, quantum 32, ADMA pacing, short-gap concealment, ADMA sample-1 crossfade, IOP kernel savestate hooks) |
+| `0002-iop-sound.patch` | IOP emulator/kernel/memory (SPU2 ADMA output, hardware voices, Gaussian interpolation, native SNDDRV mixer, quantum 32, ADMA pacing, short-gap concealment, ADMA sample-1 crossfade, CGR-7 locked host pitch + wall-clock IOP catch-up, ~5 Hz DC blocker, tighter post-underrun declick cap, IOP kernel savestate hooks) |
 | `0003-gs-cpu-gpu.patch` | GS frontend (incl. the Vulkan backend selection, draw-list hooks, and GS savestate pack/unpack), CPU backend, GPU backend (`gs_gpu_backend.inl`), GIF arbiter, draw tagging (`gs_drawtag.inl`), widescreen HUD (`gs_wshud.inl`, with menu-panel centring) |
-| `0004-vu1-vif1.patch` | VU1 core/JIT (`ps2_vu1_native.inl`, M3), async VU1 thread (`PS2X_GS_STAGE_PIPE` default off), VIF1 interpreter |
-| `0005-ee-core-ipu-sched.patch` | EE scheduler (incl. IOP audio catch-up), `ps2_memory.cpp` (IPU glue, SPR chain DMA, timer batching), `ps2_runtime.cpp` (F8/F9 poll), `ps2_pad.cpp`, `ps2_ipu.inl` |
-| `0006-vulkan.patch` | Vulkan GS backend (`PS2X_GS_BACKEND=vulkan`): `gs_vk_backend.cpp`, `gs_vk_render.inl`, `gs_vk_vram.inl` (`begin()` waitAll, mid-frame kick semaphore chain), `gs_drawlist.inl`, shaders `shaders/gs_vk_*` (compiled with glslangValidator), `ps2xRuntime/CMakeLists.txt`, `gs_backend.h`, `gs_types.h` |
+| `0004-vu1-vif1.patch` | VU1 core/JIT (`ps2_vu1_native.inl`, M3, later JIT helper/speed-up work), async VU1 thread (`PS2X_GS_STAGE_PIPE` default off), VIF1 interpreter |
+| `0005-ee-core-ipu-sched.patch` | EE scheduler (incl. CGR-7 `iopCatchupToWall`), `ps2_memory.cpp` (IPU glue, SPR chain DMA, timer batching), `ps2_runtime.cpp` (F8/F9 poll, optional `PS2X_SMOOTH` / `BLACKKAT_120FPS` present pan), `ps2_pad.cpp`, `ps2_ipu.inl` |
+| `0006-vulkan.patch` | Vulkan GS backend (`PS2X_GS_BACKEND=vulkan`): `gs_vk_backend.cpp`, `gs_vk_render.inl`, `gs_vk_vram.inl` (`begin()` waitAll, mid-frame kick semaphore chain), FBA second pass, depth as z/2^32, ATE, wideLines for 1 px lines, `gs_drawlist.inl`, shaders `shaders/gs_vk_*` (compiled with glslangValidator), `ps2xRuntime/CMakeLists.txt`, `gs_backend.h`, `gs_types.h` |
 | `0007-savestate-rtc.patch` | Save states (`ps2_savestate.h` / `.cpp` / `ps2_savestate_ee.inl`), CDVD savestate hooks (`iop_cdvd.cpp`), `sceCdReadClock` JST (UTC+9) in `CD.cpp` |
 
 ```bash

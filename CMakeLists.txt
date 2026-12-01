@@ -18,6 +18,86 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     add_compile_options(-msse4.1)
 endif()
 
+# Opt-in profile-guided optimisation. The linux-release preset does not set this.
+# Flags are applied only to the runtime, IOP, launcher, and the hand-written
+# blackkat sources — not the ~37k generated EE functions, which would make a
+# PGO rebuild take hours for little gain (see docs/pgo.md and tools/pgo.sh).
+set(BLACKKAT_PGO "" CACHE STRING "PGO mode: empty (off), generate, or use")
+set_property(CACHE BLACKKAT_PGO PROPERTY STRINGS "" generate use)
+set(BLACKKAT_PGO_DIR "${CMAKE_BINARY_DIR}/pgo" CACHE PATH
+    "Directory for PGO raw profiles and the merged profdata")
+set(BLACKKAT_PGO_FILE "${BLACKKAT_PGO_DIR}/default.profdata" CACHE FILEPATH
+    "Merged Clang profdata used when BLACKKAT_PGO=use")
+
+string(TOLOWER "${BLACKKAT_PGO}" _bkr_pgo)
+set(_bkr_pgo_compile "")
+set(_bkr_pgo_link "")
+if(_bkr_pgo STREQUAL "generate")
+    file(MAKE_DIRECTORY "${BLACKKAT_PGO_DIR}")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(_bkr_pgo_compile "-fprofile-generate=${BLACKKAT_PGO_DIR}")
+        set(_bkr_pgo_link "-fprofile-generate=${BLACKKAT_PGO_DIR}")
+        message(STATUS "BlackKatRecomp: PGO generate -> ${BLACKKAT_PGO_DIR} (Clang, runtime/launcher/overrides only).")
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set(_bkr_pgo_compile "-fprofile-generate=${BLACKKAT_PGO_DIR}")
+        set(_bkr_pgo_link "-fprofile-generate=${BLACKKAT_PGO_DIR}")
+        message(STATUS "BlackKatRecomp: PGO generate -> ${BLACKKAT_PGO_DIR} (GCC, runtime/launcher/overrides only).")
+    else()
+        message(FATAL_ERROR "BLACKKAT_PGO=generate requires Clang or GCC (this compiler is ${CMAKE_CXX_COMPILER_ID})")
+    endif()
+elseif(_bkr_pgo STREQUAL "use")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        if(NOT EXISTS "${BLACKKAT_PGO_FILE}")
+            message(FATAL_ERROR
+                "BLACKKAT_PGO=use needs a merged profile at BLACKKAT_PGO_FILE=${BLACKKAT_PGO_FILE}. "
+                "Run the generate build, train, and llvm-profdata merge (see tools/pgo.sh).")
+        endif()
+        set(_bkr_pgo_compile "-fprofile-use=${BLACKKAT_PGO_FILE};-Wno-error=profile-instr-out-of-date;-Wno-error=profile-instr-unprofiled")
+        set(_bkr_pgo_link "-fprofile-use=${BLACKKAT_PGO_FILE}")
+        message(STATUS "BlackKatRecomp: PGO use <- ${BLACKKAT_PGO_FILE} (Clang, runtime/launcher/overrides only)")
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set(_bkr_pgo_compile "-fprofile-use=${BLACKKAT_PGO_DIR};-fprofile-correction;-Wno-missing-profile")
+        set(_bkr_pgo_link "-fprofile-use=${BLACKKAT_PGO_DIR};-fprofile-correction")
+        message(STATUS "BlackKatRecomp: PGO use <- ${BLACKKAT_PGO_DIR} (GCC, runtime/launcher/overrides only)")
+    else()
+        message(FATAL_ERROR "BLACKKAT_PGO=use requires Clang or GCC (this compiler is ${CMAKE_CXX_COMPILER_ID})")
+    endif()
+elseif(NOT _bkr_pgo STREQUAL "")
+    message(FATAL_ERROR "BLACKKAT_PGO must be empty, generate, or use (got '${BLACKKAT_PGO}')")
+endif()
+
+# Applied after the relevant targets exist (see bkr_apply_pgo() below).
+function(bkr_apply_pgo)
+    if(NOT _bkr_pgo_compile AND NOT _bkr_pgo_link)
+        return()
+    endif()
+    foreach(_bkr_pgo_tgt IN ITEMS ps2_runtime ps2_iop blackkat_launcher)
+        if(TARGET ${_bkr_pgo_tgt})
+            if(_bkr_pgo_compile)
+                target_compile_options(${_bkr_pgo_tgt} PRIVATE ${_bkr_pgo_compile})
+            endif()
+            if(_bkr_pgo_link)
+                # STATIC libs still accept link options for dependents in some CMake
+                # versions; the executable also gets them explicitly.
+                target_link_options(${_bkr_pgo_tgt} PRIVATE ${_bkr_pgo_link})
+            endif()
+        endif()
+    endforeach()
+    if(TARGET blackkat)
+        # Do not pass compile flags to the 37k generated EE sources on this target.
+        if(_bkr_pgo_compile)
+            set_property(SOURCE
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/overrides/blackkat_slus_20365.cpp"
+                APPEND PROPERTY COMPILE_OPTIONS ${_bkr_pgo_compile})
+        endif()
+        if(_bkr_pgo_link)
+            target_link_options(blackkat PRIVATE ${_bkr_pgo_link})
+        endif()
+    endif()
+endfunction()
+
+
 # The Vita toolchain probe in PS2Recomp switches the whole build if this is set.
 if(DEFINED ENV{VITASDK} AND NOT CMAKE_TOOLCHAIN_FILE)
     message(STATUS "Unsetting VITASDK so the Black Kat host build stays native")
@@ -129,3 +209,5 @@ if(TARGET ps2_recomp)
         VERBATIM
     )
 endif()
+
+bkr_apply_pgo()

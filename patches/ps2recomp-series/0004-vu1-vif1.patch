@@ -2205,7 +2205,7 @@ index 0000000000000000000000000000000000000000..2ca7cb3a74688f02cf3ea594d21d1b1f
 +    }
 +} // namespace ps2x_vu1async
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
-index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9cdfd70ca8 100644
+index f19e281f18c51e5e328b265ac10996e5391122cc..11dd8f59b5d7eb99bdb5de79bc1debf4621a37e1 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 +++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 @@ -1,3 +1,6 @@
@@ -2215,8 +2215,11 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
  #include "runtime/ps2_vu1.h"
  #include "runtime/gs/ps2_gif_arbiter.h"
  #include "runtime/gs/gs_frontend.h"
-@@ -12,7 +15,698 @@
+@@ -10,9 +13,701 @@
+ #include <cstdio>
+ #include <cstdlib>
  #include <cstring>
++#include <cstddef>
  #include <filesystem>
  #include <limits>
 +#include <array>
@@ -2914,7 +2917,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
  
  namespace
  {
-@@ -73,7 +767,25 @@ void VU1Interpreter::resetScheduler()
+@@ -73,7 +768,25 @@ void VU1Interpreter::resetScheduler()
      m_vfWritePipeline = {};
      m_viWritePipeline = {};
      m_accWritePipeline = {};
@@ -2941,7 +2944,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      m_vfReady = {};
      m_viReady = {};
      m_accReady = {};
-@@ -108,6 +820,7 @@ float VU1Interpreter::broadcast(const float *vf, uint8_t bc)
+@@ -108,6 +821,7 @@ float VU1Interpreter::broadcast(const float *vf, uint8_t bc)
  
  float VU1Interpreter::normalizeOperand(float value) const
  {
@@ -2949,7 +2952,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      uint32_t bits = 0;
      std::memcpy(&bits, &value, sizeof(bits));
      const uint32_t exponent = (bits >> 23) & 0xFFu;
-@@ -197,12 +910,61 @@ void VU1Interpreter::applyDestAcc(const float *result, uint8_t dest)
+@@ -197,12 +911,61 @@ void VU1Interpreter::applyDestAcc(const float *result, uint8_t dest)
  void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
                                           uint8_t laneFlags[4])
  {
@@ -3011,7 +3014,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
          long double exactResult = 0.0L;
          if (calculateFmacExactResult(component, exactResult))
          {
-@@ -478,6 +1240,27 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
+@@ -478,6 +1241,27 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
          }
  
          float product = left * right;
@@ -3039,7 +3042,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
          const long double exactProduct = static_cast<long double>(left) * static_cast<long double>(right);
          const uint8_t productFlags = normalizeFmacExactResult(product, exactProduct);
          // Product-sum instructions report Z/S/U/O from the add/subtract result
-@@ -494,6 +1277,34 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
+@@ -494,6 +1278,34 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
      if (dest == 0u)
          return;
  
@@ -3074,7 +3077,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      uint32_t mac = 0u;
      uint32_t status = 0u;
      for (uint32_t component = 0; component < 4u; ++component)
-@@ -531,8 +1342,11 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
+@@ -531,8 +1343,11 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
  
      *entry = {};
      entry->valid = true;
@@ -3086,7 +3089,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      entry->mac = mac;
      entry->status = status;
      entry->extraSticky = extraSticky;
-@@ -570,8 +1384,11 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
+@@ -570,8 +1385,11 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
          {
              entry = {};
              entry.valid = true;
@@ -3098,7 +3101,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
              entry.status = static_cast<uint32_t>(immediate) & 0xFC0u;
              entry.writesSticky = true;
              return;
-@@ -583,14 +1400,37 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
+@@ -583,14 +1401,39 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
  void VU1Interpreter::queueClip(uint32_t clip)
  {
      m_workingClip = ((m_workingClip << 6) | (clip & 0x3Fu)) & 0xFFFFFFu;
@@ -3111,14 +3114,16 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +        {
 +            const uint32_t k = static_cast<uint32_t>(__builtin_ctz(freeMask));
 +            FlagPipelineEntry &entry = m_flagPipeline[k];
-+            entry = {};
 +            entry.valid = true;
++            entry.writesMac = false;
++            entry.writesStatus = false;
++            entry.writesSticky = false;
++            entry.writesClip = true;
 +            tl_pm.flag |= 1u << k;
 +            entry.issueCycle = m_cycle;
 +            entry.readyCycle = m_cycle + kFmacLatency;
 +            vu1NoteReady(this, entry.readyCycle);
 +            entry.clip = m_workingClip;
-+            entry.writesClip = true;
 +            return;
 +        }
 +    }
@@ -3136,7 +3141,41 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
              entry.clip = m_workingClip;
              entry.writesClip = true;
              return;
-@@ -613,8 +1453,11 @@ void VU1Interpreter::queueFcset(uint32_t clip)
+@@ -602,6 +1445,33 @@ void VU1Interpreter::queueClip(uint32_t clip)
+ void VU1Interpreter::queueFcset(uint32_t clip)
+ {
+     m_workingClip = clip & 0xFFFFFFu;
++    static const bool s_fastClip = (vu1OptMask() & 1024u) != 0u;
++    if (s_fastClip && tl_pm.owner == this && !tl_bcSuppress)
++    {
++        for (uint32_t m = tl_pm.flag; m != 0u; m &= m - 1u)
++        {
++            FlagPipelineEntry &entry = m_flagPipeline[static_cast<uint32_t>(__builtin_ctz(m))];
++            if (entry.issueCycle == m_cycle)
++                entry.writesClip = false;
++        }
++        const uint32_t freeMask = ~tl_pm.flag & ((1u << kMaxFlagEntries) - 1u);
++        if (freeMask != 0u)
++        {
++            const uint32_t k = static_cast<uint32_t>(__builtin_ctz(freeMask));
++            FlagPipelineEntry &entry = m_flagPipeline[k];
++            entry.valid = true;
++            entry.writesMac = false;
++            entry.writesStatus = false;
++            entry.writesSticky = false;
++            entry.writesClip = true;
++            tl_pm.flag |= 1u << k;
++            entry.issueCycle = m_cycle;
++            entry.readyCycle = m_cycle + kFmacLatency;
++            vu1NoteReady(this, entry.readyCycle);
++            entry.clip = m_workingClip;
++            return;
++        }
++    }
+     for (FlagPipelineEntry &entry : m_flagPipeline)
+     {
+         if (entry.valid && entry.issueCycle == m_cycle)
+@@ -613,8 +1483,11 @@ void VU1Interpreter::queueFcset(uint32_t clip)
          {
              entry = {};
              entry.valid = true;
@@ -3148,7 +3187,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
              entry.clip = m_workingClip;
              entry.writesClip = true;
              return;
-@@ -629,6 +1472,7 @@ void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
+@@ -629,6 +1502,7 @@ void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
      value = normalizeResult(value, ignoredFlags);
      m_fdiv.valid = true;
      m_fdiv.readyCycle = m_cycle + latency;
@@ -3156,7 +3195,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      m_fdiv.value = value;
      m_fdiv.statusDi = statusDi & 0x30u;
  }
-@@ -643,6 +1487,7 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
+@@ -643,6 +1517,7 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
          {
              entry.valid = true;
              entry.readyCycle = m_cycle + latency;
@@ -3164,7 +3203,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
              entry.value = value;
              // EFU throughput is one cycle shorter than result visibility.
              m_efuResourceReady = m_cycle + (latency > 0u ? latency - 1u : 0u);
-@@ -659,7 +1504,10 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
+@@ -659,7 +1534,10 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
          if (!store.valid)
          {
              store.valid = true;
@@ -3175,7 +3214,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
              store.address = address;
              store.laneMask = laneMask;
              std::copy(words, words + 4, store.words.begin());
-@@ -681,6 +1529,7 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
+@@ -681,6 +1559,7 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
              write = {};
              write.valid = true;
              write.readyCycle = m_cycle + latency;
@@ -3183,7 +3222,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
              write.sequence = ++m_nextWriteSequence;
              write.reg = reg;
              write.laneMask = laneMask;
-@@ -707,6 +1556,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
+@@ -707,6 +1586,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
              write = {};
              write.valid = true;
              write.readyCycle = m_cycle + latency;
@@ -3191,7 +3230,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
              write.sequence = ++m_nextWriteSequence;
              write.reg = reg;
              write.value = value;
-@@ -728,6 +1578,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+@@ -728,6 +1608,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
              write = {};
              write.valid = true;
              write.readyCycle = m_cycle + latency;
@@ -3199,9 +3238,12 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
              write.sequence = ++m_nextWriteSequence;
              write.laneMask = laneMask;
              std::copy(value, value + 4, write.value.begin());
-@@ -744,6 +1595,101 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+@@ -742,8 +1623,109 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+     reportReservedInstruction(true, 0xFFFFFFF5u);
+ }
  
- void VU1Interpreter::commitReadyPipelines()
+-void VU1Interpreter::commitReadyPipelines()
++void __attribute__((hot)) VU1Interpreter::commitReadyPipelines()
  {
 +    static const bool s_noHint = []() { const char *e = std::getenv("PS2X_VU1_NOHINT"); return e && e[0] == '1'; }();
 +    if (!s_noHint && g_vu1HintOwner == this && m_cycle < g_vu1CommitHint)
@@ -3244,7 +3286,8 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                m_state.status = (m_state.status & 0x03Fu) | (entry.status & 0xFC0u);
 +            if (entry.writesClip)
 +                m_state.clip = entry.clip;
-+            entry = {};
++            entry.valid = false;
++            entry.writesMac = entry.writesStatus = entry.writesSticky = entry.writesClip = false;
 +            tl_pm.flag &= ~(1u << k);
 +        }
 +        if (m_fdiv.valid)
@@ -3254,7 +3297,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                m_state.q = m_fdiv.value;
 +                const uint32_t currentDi = m_fdiv.statusDi & 0x30u;
 +                m_state.status = (m_state.status & 0xFCFu) | currentDi | (currentDi << 6);
-+                m_fdiv = {};
++                m_fdiv.valid = false;
 +            }
 +            else
 +                next = std::min(next, m_fdiv.readyCycle);
@@ -3282,16 +3325,21 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +            }
 +            if (m_activeVuData && store.address + 16u <= m_activeVuDataSize)
 +            {
-+                uint32_t oldWords[4]{};
-+                std::memcpy(oldWords, m_activeVuData + store.address, sizeof(oldWords));
-+                for (uint32_t component = 0; component < 4u; ++component)
++                if (store.laneMask == 0xFu)
++                    std::memcpy(m_activeVuData + store.address, store.words.data(), 16u);
++                else
 +                {
-+                    if ((store.laneMask & laneForComponent(component)) != 0u)
-+                        oldWords[component] = store.words[component];
++                    uint32_t oldWords[4]{};
++                    std::memcpy(oldWords, m_activeVuData + store.address, sizeof(oldWords));
++                    for (uint32_t component = 0; component < 4u; ++component)
++                    {
++                        if ((store.laneMask & laneForComponent(component)) != 0u)
++                            oldWords[component] = store.words[component];
++                    }
++                    std::memcpy(m_activeVuData + store.address, oldWords, sizeof(oldWords));
 +                }
-+                std::memcpy(m_activeVuData + store.address, oldWords, sizeof(oldWords));
 +            }
-+            store = {};
++            store.valid = false;
 +            tl_pm.store &= ~(1u << k);
 +        }
 +        g_vu1HintOwner = this;
@@ -3301,7 +3349,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      for (FlagPipelineEntry &entry : m_flagPipeline)
      {
          if (!entry.valid || entry.readyCycle > m_cycle)
-@@ -800,6 +1746,11 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -800,6 +1782,11 @@ void VU1Interpreter::commitReadyPipelines()
          store = {};
      }
  
@@ -3313,7 +3361,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      for (PendingVfWrite &write : m_vfWritePipeline)
      {
          if (!write.valid || write.readyCycle > m_cycle)
-@@ -838,6 +1789,56 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -838,6 +1825,56 @@ void VU1Interpreter::commitReadyPipelines()
          }
          write = {};
      }
@@ -3370,7 +3418,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
  }
  
  void VU1Interpreter::progressXgkick()
-@@ -846,17 +1847,40 @@ void VU1Interpreter::progressXgkick()
+@@ -846,17 +1883,40 @@ void VU1Interpreter::progressXgkick()
          return;
  
      ++m_xgkick.cycleCredit;
@@ -3411,7 +3459,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
          for (uint32_t i = 0; i < 16u; ++i)
          {
              const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
-@@ -890,6 +1914,7 @@ void VU1Interpreter::progressXgkick()
+@@ -890,6 +1950,7 @@ void VU1Interpreter::progressXgkick()
  
              if (tagBytes > XgkickPipeline::kBufferSize - qwordOffset)
              {
@@ -3419,11 +3467,14 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
                  reportReservedInstruction(false, 0xFFFFFFFBu);
                  m_xgkick.active = false;
                  return;
-@@ -919,7 +1944,23 @@ void VU1Interpreter::finishXgkick()
+@@ -919,10 +1980,26 @@ void VU1Interpreter::finishXgkick()
      if (!m_xgkick.active)
          return;
  
 -    if (m_activeMemory)
+-        m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
+-    else if (m_activeGs)
+-        m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
 +    if (tl_gifMode != 0)
 +    {
 +        tl_gifHash = vu1Fnv(m_xgkick.packet.data(), m_xgkick.totalBytes, tl_gifHash ^ m_xgkick.totalBytes);
@@ -3441,10 +3492,13 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +        m_activeMemory->submitGifPacket(GifPathId::Path1, s_dtBuf.data(), static_cast<uint32_t>(s_dtBuf.size()));
 +    }
 +    else if (m_activeMemory)
-         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
-     else if (m_activeGs)
-         m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
-@@ -932,11 +1973,38 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
++        m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
++    else if (m_activeGs)
++        m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
+     m_xgkick.active = false;
+ }
+ 
+@@ -932,11 +2009,38 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
          return;
  
      const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
@@ -3484,13 +3538,12 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
  }
  
  void VU1Interpreter::advanceOneCycle()
-@@ -951,8 +2019,23 @@ void VU1Interpreter::advanceOneCycle()
+@@ -951,8 +2055,23 @@ void VU1Interpreter::advanceOneCycle()
  
  void VU1Interpreter::advanceTo(uint64_t targetCycle)
  {
 +    static const bool s_jitOn = vu1JitOn();
      while (m_cycle < targetCycle)
--        advanceOneCycle();
 +    {
 +        // Stall cycles where no pipeline entry can become ready and no PATH1 transfer is
 +        // running do nothing in advanceOneCycle() (commitReadyPipelines returns on the hint,
@@ -3504,12 +3557,12 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                m_state.cycles = m_cycle;
 +            }
 +        }
-+        advanceOneCycle();
+         advanceOneCycle();
 +    }
  }
  
  bool VU1Interpreter::pipelinesPending() const
-@@ -988,32 +2071,36 @@ void VU1Interpreter::flushPipelines()
+@@ -988,32 +2107,36 @@ void VU1Interpreter::flushPipelines()
  
  uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &decoded) const
  {
@@ -3559,7 +3612,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
          }
      }
  
-@@ -1063,11 +2150,9 @@ void VU1Interpreter::markPairWrites(const DecodedInstructionPair &decoded)
+@@ -1063,11 +2186,9 @@ void VU1Interpreter::markPairWrites(const DecodedInstructionPair &decoded)
          }
      }
  
@@ -3574,7 +3627,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      for (uint32_t component = 0; component < 4u; ++component)
      {
          if ((decoded.upperUsage.accWrite & laneForComponent(component)) != 0u)
-@@ -1584,6 +2669,9 @@ void VU1Interpreter::reportReservedInstruction(bool upper, uint32_t instruction)
+@@ -1584,6 +2705,9 @@ void VU1Interpreter::reportReservedInstruction(bool upper, uint32_t instruction)
      m_stopRequested = true;
  }
  
@@ -3584,7 +3637,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
  void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
                               uint8_t *vuData, uint32_t dataSize,
                               GS &gs, PS2Memory *memory,
-@@ -1605,6 +2693,39 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
+@@ -1605,6 +2729,39 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
      m_state.vf[0][1] = 0.0f;
      m_state.vf[0][2] = 0.0f;
      m_state.vf[0][3] = 1.0f;
@@ -3624,7 +3677,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
  }
  
-@@ -1617,6 +2738,39 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
+@@ -1617,6 +2774,39 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
      m_state.itop = itop;
      m_state.stoppedByD = false;
      m_state.stoppedByT = false;
@@ -3664,7 +3717,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
  }
  
-@@ -1624,6 +2778,61 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1624,6 +2814,61 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                           uint8_t *vuData, uint32_t dataSize,
                           GS &gs, PS2Memory *memory, uint32_t maxCycles)
  {
@@ -3726,7 +3779,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      m_activeVuData = vuData;
      m_activeVuDataSize = dataSize;
      m_activeGs = &gs;
-@@ -1632,21 +2841,2654 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1632,21 +2877,3000 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
      const int previousRoundingMode = std::fegetround();
      const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
      const uint64_t budgetEnd = m_cycle + maxCycles;
@@ -4881,6 +4934,14 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +        static_cast<VU1Interpreter *>(c->self)->queueClip(a);
 +        return 0u;
 +    };
++    const Vu1JitHelper hFcset = +[](Vu1JitCtx *c, uint32_t a, uint32_t) -> uint32_t {
++        static_cast<VU1Interpreter *>(c->self)->queueFcset(a);
++        return 0u;
++    };
++    const Vu1JitHelper hXgStart = +[](Vu1JitCtx *c, uint32_t a, uint32_t) -> uint32_t {
++        static_cast<VU1Interpreter *>(c->self)->startXgkick(a);
++        return 0u;
++    };
 +    // PS2X_VU1_OPT bit 12: DIV/SQRT/RSQRT straight from the block (same code as execLower).
 +    const Vu1JitHelper hDivQ = +[](Vu1JitCtx *c, uint32_t instr, uint32_t) -> uint32_t {
 +        VU1OS(hLower);
@@ -4995,9 +5056,17 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +        const int32_t oPc = off(&m_state.pc), oCyc = off(&m_cycle), oCycles = off(&m_state.cycles), oFlat = off(flatRdy),
 +                      oCui = off(&m_currentUpperInstruction), oVbv = off(&m_viBranchBackupValid),
 +                      oVf0 = off(&m_state.vf[0][0]), oVi0 = off(&m_state.vi[0]), oBp = off(&m_state.branchPending),
-+                      oXga = off(&m_xgkick.active), oStop = off(&m_stopRequested), oEbit = off(&m_state.ebit),
++                      oXga = off(&m_xgkick.active), oFdivV = off(&m_fdiv.valid), oFdivR = off(&m_fdiv.readyCycle),
++                      oFdivVal = off(&m_fdiv.value), oFdivDi = off(&m_fdiv.statusDi),
++                      oWclip = off(&m_workingClip), oPipe = off(&m_flagPipeline[0]),
++                      oEfuRdy = off(&m_efuResourceReady), oEfu0v = off(&m_efu[0].valid), oEfu0r = off(&m_efu[0].readyCycle),
++                      oEfu1v = off(&m_efu[1].valid), oEfu1r = off(&m_efu[1].readyCycle),
++                      oStop = off(&m_stopRequested), oEbit = off(&m_state.ebit),
 +                      oBdl = off(&m_state.branchDelay), oBtg = off(&m_state.branchTarget), oHalt = off(&m_state.haltAfterDelaySlot);
 +        static_assert(sizeof(m_state.branchDelay) == 4 && sizeof(m_state.branchTarget) == 4 && sizeof(m_state.haltAfterDelaySlot) == 1, "branch field sizes");
++        static_assert(offsetof(FlagPipelineEntry, readyCycle) == 0 && offsetof(FlagPipelineEntry, issueCycle) == 8, "flag entry cycles");
++        static_assert(offsetof(FlagPipelineEntry, clip) == 28 && offsetof(FlagPipelineEntry, valid) == 32, "flag entry clip/valid");
++        static_assert(offsetof(FlagPipelineEntry, writesMac) == 33 && offsetof(FlagPipelineEntry, writesClip) == 36, "flag entry writes");
 +        const int32_t oBudget = static_cast<int32_t>(offsetof(Vu1JitCtx, budgetEnd));
 +        static_assert(sizeof(m_stopRequested) == 1 && sizeof(m_state.ebit) == 1 && sizeof(m_state.branchPending) == 1, "flag sizes");
 +        struct Exit { uint8_t *jmpEnd; uint32_t done; uint32_t pc; };
@@ -5258,6 +5327,12 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                e.movsxEaxAx();
 +                e.movMR32(kRbx, vi(r), kRax);
 +            };
++            const auto decVi = [&](uint8_t r) { // vi[r] = (int16)(vi[r] - 1)
++                e.movRM32(kRax, kRbx, vi(r));
++                e.subEaxI32(1u);
++                e.movsxEaxAx();
++                e.movMR32(kRbx, vi(r), kRax);
++            };
 +            const auto storeCall = [&](uint32_t info) { // queueStore(eax, ...)
 +                e.movRR(kRdi, kR12);
 +                e.movRRd(kRsi, kRax);
@@ -5321,8 +5396,9 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                e.patch(j2, e.p);
 +            };
 +            // Decide first (no code emitted for unsupported ops)
-+            enum Op { kNone, kLQ, kSQ, kILW, kISW, kIADDIU, kISUBIU, kFCAND, kIBEQ, kIBNE, kIADD, kIADDI, kIAND, kIOR,
-+                      kMOVE, kLQI, kSQI, kMTIR, kMFIR, kILWR, kISWR };
++            enum Op { kNone, kLQ, kSQ, kILW, kISW, kIADDIU, kISUBIU, kFCAND, kFCSET, kFCOR, kFCGET, kIBEQ, kIBNE, kIBcc,
++                      kIADD, kIADDI, kIAND, kIOR, kMOVE, kLQI, kSQI, kLQD, kSQD, kMR32, kMTIR, kMFIR, kILWR, kISWR,
++                      kXTOP, kXITOP, kXGKICK, kWAITQ, kB, kBAL, kJR, kJALR };
 +            Op op = kNone;
 +            const bool mem = nativeLowerOk;
 +            if (major == 0x00u && mem) op = kLQ;
@@ -5331,8 +5407,16 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +            else if (major == 0x05u && mem && s_nativeOpsEnv) op = kISW;
 +            else if (major == 0x08u) op = kIADDIU;
 +            else if (major == 0x09u) op = kISUBIU;
++            else if (major == 0x11u && s_nativeOpsEnv) op = kFCSET;
 +            else if (major == 0x12u && s_nativeOpsEnv) op = kFCAND;
++            else if (major == 0x13u && s_nativeOpsEnv) op = kFCOR;
++            else if (major == 0x1Cu && s_nativeOpsEnv) op = kFCGET;
++            else if (major == 0x20u && s_nativeOpsEnv) op = kB;
++            else if (major == 0x21u && s_nativeOpsEnv) op = kBAL;
++            else if (major == 0x24u && s_nativeOpsEnv) op = kJR;
++            else if (major == 0x25u && s_nativeOpsEnv) op = kJALR;
 +            else if ((major == 0x28u || major == 0x29u) && s_nativeOpsEnv) op = major == 0x28u ? kIBEQ : kIBNE;
++            else if (major >= 0x2Cu && major <= 0x2Fu && s_nativeOpsEnv) op = kIBcc;
 +            else if (major == 0x40u)
 +            {
 +                const uint8_t funct = instr & 0x3Fu;
@@ -5344,14 +5428,21 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                {
 +                    const uint8_t funct2 = (uint8_t)((instr & 0x3u) | ((instr >> 4) & 0x7Cu));
 +                    if (funct2 == 0x30u) op = kMOVE;
++                    else if (funct2 == 0x31u && s_nativeOpsEnv) op = kMR32;
 +                    else if (funct2 == 0x34u && mem) op = kLQI;
 +                    else if (s_nativeOpsEnv)
 +                    {
 +                        if (funct2 == 0x35u && mem) op = kSQI;
++                        else if (funct2 == 0x36u && mem) op = kLQD;
++                        else if (funct2 == 0x37u && mem) op = kSQD;
 +                        else if (funct2 == 0x3Cu) op = kMTIR;
 +                        else if (funct2 == 0x3Du) op = kMFIR;
 +                        else if (funct2 == 0x3Eu && mem) op = kILWR;
 +                        else if (funct2 == 0x3Fu && mem) op = kISWR;
++                        else if (funct2 == 0x3Bu) op = kWAITQ;
++                        else if (funct2 == 0x68u) op = kXTOP;
++                        else if (funct2 == 0x69u) op = kXITOP;
++                        else if (funct2 == 0x6Cu) op = kXGKICK;
 +                    }
 +                }
 +            }
@@ -5415,6 +5506,38 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                e.movzxEaxAl();
 +                e.movMR32(kRbx, vi(1), kRax);
 +                break;
++            case kFCSET:
++                e.movRR(kRdi, kR12);
++                e.movRI32(kRsi, instr & 0xFFFFFFu);
++                e.xorRR32(kRdx);
++                e.call(reinterpret_cast<const void *>(hFcset));
++                break;
++            case kFCOR:
++                e.movRM32(kRax, kRbx, off(&m_state.clip));
++                e.orEaxI32(instr & 0xFFFFFFu);
++                e.cmpEaxI32(0xFFFFFFu);
++                e.seteAl();
++                e.movzxEaxAl();
++                e.movMR32(kRbx, vi(1), kRax);
++                break;
++            case kFCGET:
++                if (it != 0)
++                {
++                    e.movRM32(kRax, kRbx, off(&m_state.clip));
++                    e.andEaxI32(0x0FFFu);
++                    e.movMR32(kRbx, vi(it), kRax);
++                }
++                break;
++            case kWAITQ:
++                break;
++            case kXGKICK:
++                e.movRM32(kRax, kRbx, vi(is));
++                e.movzxEaxAx();
++                e.movRR(kRdi, kR12);
++                e.movRR(kRsi, kRax);
++                e.xorRR32(kRdx);
++                e.call(reinterpret_cast<const void *>(hXgStart));
++                break;
 +            case kIBEQ:
 +            case kIBNE:
 +            {
@@ -5428,6 +5551,49 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                e.movM32I(kRbx, off(&m_state.branchTarget), target);
 +                e.movM32I(kRbx, off(&m_state.branchDelay), 1u);
 +                e.patch(jNo, e.p);
++                break;
++            }
++            case kIBcc:
++            {
++                const int16_t imm = IMM11(instr);
++                const uint32_t target = (idx * 8u + 8u + static_cast<uint32_t>(static_cast<int32_t>(imm) * 8)) & microAddressMask();
++                readBranchVi(is, kRax);
++                e.movsxEaxAx();
++                e.testEax();
++                // skip when the signed condition is false (IBLTZ/IBGTZ/IBLEZ/IBGEZ)
++                const uint8_t skip = major == 0x2Cu ? kCcNS : major == 0x2Du ? kCcLE : major == 0x2Eu ? kCcG : kCcS;
++                uint8_t *const jNo = e.jcc(skip);
++                e.movM8I(kRbx, oBp, 1u);
++                e.movM32I(kRbx, off(&m_state.branchTarget), target);
++                e.movM32I(kRbx, off(&m_state.branchDelay), 1u);
++                e.patch(jNo, e.p);
++                break;
++            }
++            case kB:
++            case kBAL:
++            {
++                const int16_t imm = IMM11(instr);
++                const uint32_t target = (idx * 8u + 8u + static_cast<uint32_t>(static_cast<int32_t>(imm) * 8)) & microAddressMask();
++                if (op == kBAL && it != 0)
++                    e.movM32I(kRbx, vi(it), idx + 2u);
++                e.movM8I(kRbx, oBp, 1u);
++                e.movM32I(kRbx, off(&m_state.branchTarget), target);
++                e.movM32I(kRbx, off(&m_state.branchDelay), 1u);
++                break;
++            }
++            case kJR:
++            case kJALR:
++            {
++                // Target from the pre-link VI (JALR it==is must not see the written RA).
++                readBranchVi(is, kRax);
++                e.movzxEaxAx();
++                e.shlEaxI(3);
++                e.andEaxI32(microAddressMask());
++                if (op == kJALR && it != 0)
++                    e.movM32I(kRbx, vi(it), idx + 2u);
++                e.movM8I(kRbx, oBp, 1u);
++                e.movMR32(kRbx, off(&m_state.branchTarget), kRax);
++                e.movM32I(kRbx, off(&m_state.branchDelay), 1u);
 +                break;
 +            }
 +            case kIADD:
@@ -5473,6 +5639,36 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                storeVf(vfS);
 +                if (it != 0)
 +                    incVi(it);
++                break;
++            case kLQD:
++                if (is != 0)
++                    decVi(is);
++                addrU16(is);
++                dataPtr();
++                e.movupsLoad(0, kRcx, 0);
++                emitApplyDest(oVf + vfT * 16, dest);
++                if (vfT == 0u && dest != 0u) pairWritesZero = true;
++                break;
++            case kSQD:
++                if (it != 0)
++                    decVi(it);
++                addrU16(it);
++                storeVf(vfS);
++                break;
++            case kMR32:
++                e.movupsLoad(0, kRbx, oVf + vfS * 16);
++                e.pshufd(0, 0, 0x39u); // xyzw -> yzwx
++                emitApplyDest(oVf + vfT * 16, dest);
++                if (vfT == 0u && dest != 0u) pairWritesZero = true;
++                break;
++            case kXTOP:
++            case kXITOP:
++                if (it != 0)
++                {
++                    e.movRM32(kRax, kRbx, off(op == kXTOP ? &m_state.top : &m_state.itop));
++                    e.andEaxI32(0x3FFu);
++                    e.movMR32(kRbx, vi(it), kRax);
++                }
 +                break;
 +            case kMTIR:
 +                if (it != 0)
@@ -5612,13 +5808,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +            const bool skipReg = i >= ssWindow && noRegArr && noRegArr[idx] != 0u;
 +            uint8_t seen[16];
 +            uint32_t ns = 0;
-+            if (resTerms)
-+            {
-+                callH(hStall, idx | (skipReg ? 0x10000u : 0u), 0u);
-+                e.testEax();
-+                exits.push_back({e.jcc(kCcNE), i, kNoPc});
-+            }
-+            else if (!skipReg)
++            if (!skipReg)
 +            {
 +                // same slots as the C++ fixed scan (padding entries are slot 0), duplicates dropped
 +                const uint32_t nr = ps.nRead > 8u ? 16u : 8u;
@@ -5644,14 +5834,72 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                    ns = keep;
 +                }
 +            }
-+            if (!resTerms && !skipReg && ns != 0u)
++            const bool nativeRes = s_nativeStallEnv && resTerms;
++            if (resTerms && !nativeRes)
 +            {
-+                e.movRM(kRax, kRbx, oFlat + seen[0] * 8);
-+                for (uint32_t q = 1; q < ns; ++q)
-+                {
-+                    e.movRM(kRcx, kRbx, oFlat + seen[q] * 8);
++                callH(hStall, idx | (skipReg ? 0x10000u : 0u), 0u);
++                e.testEax();
++                exits.push_back({e.jcc(kCcNE), i, kNoPc});
++            }
++            else if (nativeRes || (!skipReg && ns != 0u))
++            {
++                const auto maxRaxMem = [&](int32_t o) {
++                    e.movRM(kRcx, kRbx, o);
 +                    e.cmpRR(kRax, kRcx);
 +                    e.cmovbRR(kRax, kRcx);
++                };
++                const auto emitReady = [&]() {
++                    e.movRM(kRax, kRbx, oCyc);
++                    if (!skipReg)
++                    {
++                        for (uint32_t q = 0; q < ns; ++q)
++                            maxRaxMem(oFlat + seen[q] * 8);
++                    }
++                    if (lu.waitQ || lu.pipeline == PipelineFdiv)
++                    {
++                        e.cmpM8I(kRbx, oFdivV, 0u);
++                        uint8_t *const jNoQ = e.jcc(kCcE);
++                        maxRaxMem(oFdivR);
++                        e.patch(jNoQ, e.p);
++                    }
++                    if (lu.pipeline == PipelineEfu)
++                        maxRaxMem(oEfuRdy);
++                    if (lu.waitP)
++                    {
++                        e.cmpM8I(kRbx, oEfu0v, 0u);
++                        uint8_t *const j0 = e.jcc(kCcE);
++                        maxRaxMem(oEfu0r);
++                        e.patch(j0, e.p);
++                        e.cmpM8I(kRbx, oEfu1v, 0u);
++                        uint8_t *const j1 = e.jcc(kCcE);
++                        maxRaxMem(oEfu1r);
++                        e.patch(j1, e.p);
++                    }
++                    if (lu.pipeline == PipelineXgkick)
++                    {
++                        e.cmpM8I(kRbx, oXga, 0u);
++                        uint8_t *const jNoX = e.jcc(kCcE);
++                        e.movRM(kRcx, kRbx, oCyc);
++                        e.leaRM(kRcx, kRcx, 1);
++                        e.cmpRR(kRax, kRcx);
++                        e.cmovbRR(kRax, kRcx);
++                        e.patch(jNoX, e.p);
++                    }
++                };
++                uint8_t *xgLoop = nullptr;
++                if (nativeRes && lu.pipeline == PipelineXgkick)
++                    xgLoop = e.p;
++                if (nativeRes)
++                    emitReady();
++                else
++                {
++                    e.movRM(kRax, kRbx, oFlat + seen[0] * 8);
++                    for (uint32_t q = 1; q < ns; ++q)
++                    {
++                        e.movRM(kRcx, kRbx, oFlat + seen[q] * 8);
++                        e.cmpRR(kRax, kRcx);
++                        e.cmovbRR(kRax, kRcx);
++                    }
 +                }
 +                e.cmpRM(kRax, kRbx, oCyc);
 +                uint8_t *const jOk = e.jcc(kCcBE);
@@ -5660,16 +5908,19 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                    e.cmpRM(kRax, kR12, oBudget);
 +                    uint8_t *const jBudget = e.jcc(kCcAE);
 +                    stallCalls.push_back(e.callRel());
-+                    uint8_t *const jDone = e.jmp();
++                    if (xgLoop)
++                        e.patch(e.jmp(), xgLoop);
++                    uint8_t *const jDone = xgLoop ? nullptr : e.jmp();
 +                    e.patch(jBudget, e.p);
-+                    callH(hStall, idx, 0u);
++                    callH(hStall, idx | (skipReg ? 0x10000u : 0u), 0u);
 +                    e.testEax();
 +                    exits.push_back({e.jcc(kCcNE), i, kNoPc});
-+                    e.patch(jDone, e.p);
++                    if (jDone)
++                        e.patch(jDone, e.p);
 +                }
 +                else
 +                {
-+                    callH(hStall, idx, 0u);
++                    callH(hStall, idx | (skipReg ? 0x10000u : 0u), 0u);
 +                    e.testEax();
 +                    exits.push_back({e.jcc(kCcNE), i, kNoPc});
 +                }
@@ -5712,9 +5963,60 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                e.pmovmskbEax(0);
 +                e.andEaxI32(0x3Fu);
 +                e.movM32I(kRbx, oCui, d.upper);
++                e.movRRd(kRdx, kRax); // edx = 6-bit clip (hClip arg)
++                e.movRI64(kRsi, reinterpret_cast<uint64_t>(&tl_pm));
++                e.cmpM0R(kRsi, kRbx);
++                uint8_t *const jClipFb1 = e.jcc(kCcNE);
++                e.movRM32(kRax, kRsi, static_cast<int32_t>(offsetof(Vu1PipeMask, flag)));
++                e.b(0xF7); e.b(0xD0); // not eax
++                e.andEaxI32((1u << kMaxFlagEntries) - 1u);
++                uint8_t *const jClipFb2 = e.jcc(kCcE);
++                e.b(0x0F); e.b(0xBC); e.b(0xC0); // bsf eax, eax  (k)
++                e.movRM32(kRcx, kRbx, oWclip);
++                e.b(0xC1); e.b(0xE1); e.b(0x06); // shl ecx, 6
++                e.b(0x09); e.b(0xD1);             // or ecx, edx
++                e.b(0x81); e.b(0xE1); e.d32(0x00FFFFFFu);
++                e.movMR32(kRbx, oWclip, kRcx);
++                e.b(0x69); e.b(0xF0); e.d32(static_cast<uint32_t>(sizeof(FlagPipelineEntry))); // imul esi, eax, sizeof
++                e.leaRM(kRdi, kRbx, oPipe);
++                e.b(0x48); e.b(0x01); e.b(0xF7); // add rdi, rsi
++                e.movRM(kRsi, kRbx, oCyc);
++                e.movMR(kRdi, static_cast<int32_t>(offsetof(FlagPipelineEntry, issueCycle)), kRsi);
++                e.leaRM(kRsi, kRsi, static_cast<int32_t>(kFmacLatency));
++                e.movMR(kRdi, static_cast<int32_t>(offsetof(FlagPipelineEntry, readyCycle)), kRsi);
++                e.movMR32(kRdi, static_cast<int32_t>(offsetof(FlagPipelineEntry, clip)), kRcx);
++                e.movM8I(kRdi, static_cast<int32_t>(offsetof(FlagPipelineEntry, valid)), 1u);
++                e.movM8I(kRdi, static_cast<int32_t>(offsetof(FlagPipelineEntry, writesMac)), 0u);
++                e.movM8I(kRdi, static_cast<int32_t>(offsetof(FlagPipelineEntry, writesStatus)), 0u);
++                e.movM8I(kRdi, static_cast<int32_t>(offsetof(FlagPipelineEntry, writesSticky)), 0u);
++                e.movM8I(kRdi, static_cast<int32_t>(offsetof(FlagPipelineEntry, writesClip)), 1u);
++                e.movRI64(kRsi, reinterpret_cast<uint64_t>(&tl_pm));
++                e.movRRd(kRcx, kRax);
++                e.movRI32(kRdx, 1u);
++                e.b(0xD3); e.b(0xE2); // shl edx, cl
++                e.rex(false, kRdx, kRsi); e.b(0x09); e.mem(kRdx, kRsi, static_cast<int32_t>(offsetof(Vu1PipeMask, flag)));
++                e.movRM(kRsi, kRbx, oCyc);
++                e.leaRM(kRsi, kRsi, static_cast<int32_t>(kFmacLatency));
++                e.cmpM0R(kR14, kRbx);
++                uint8_t *const jClipOwn = e.jcc(kCcNE);
++                e.cmpRM0(kRsi, kR15);
++                uint8_t *const jClipGe = e.jcc(kCcAE);
++                e.movM0R(kR15, kRsi);
++                e.patch(jClipGe, e.p);
++                uint8_t *const jClipAfter = e.jmp();
++                e.patch(jClipOwn, e.p);
++                e.movM0R(kR14, kRbx);
++                e.xorRR32(kRcx);
++                e.movM0R(kR15, kRcx);
++                e.patch(jClipAfter, e.p);
++                uint8_t *const jClipSkip = e.jmp();
++                e.patch(jClipFb1, e.p);
++                e.patch(jClipFb2, e.p);
 +                e.movRR(kRdi, kR12);
-+                e.movRRd(kRsi, kRax);
++                e.movRRd(kRsi, kRdx);
++                e.xorRR32(kRdx);
 +                e.call(reinterpret_cast<const void *>(hClip));
++                e.patch(jClipSkip, e.p);
 +            }
 +            else if (!emitUpper(d.upper))
 +            {
@@ -5743,7 +6045,104 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
 +                     ((((d.lower & 0x3u) | ((d.lower >> 4) & 0x7Cu)) - 0x38u) <= 2u) && (lu.viWrite & 0xFFFEu) == 0u)
 +            {
 +                pairWritesZero = true;
-+                callH(hDivQ, d.lower, 0u);
++                const uint32_t funct2 = (d.lower & 0x3u) | ((d.lower >> 4) & 0x7Cu);
++                const int fsf = (d.lower >> 21) & 0x3, ftf = (d.lower >> 23) & 0x3;
++                const uint8_t vfS = FS(d.lower), vfT = FT(d.lower);
++                const auto emitNormEax = [&]() {
++                    e.movRRd(kRcx, kRax);
++                    e.b(0xC1); e.b(0xE9); e.b(0x17); // shr ecx, 23
++                    e.b(0x83); e.b(0xE1); e.b(0xFF); // and ecx, 0xFF
++                    uint8_t *const jDen = e.jcc(kCcE);
++                    e.b(0x83); e.b(0xF9); e.b(0xFF); // cmp ecx, 0xFF
++                    uint8_t *const jOk = e.jcc(kCcNE);
++                    e.andEaxI32(0x80000000u);
++                    e.orEaxI32(0x7F7FFFFFu);
++                    uint8_t *const jDoneN = e.jmp();
++                    e.patch(jDen, e.p);
++                    e.andEaxI32(0x80000000u);
++                    e.patch(jOk, e.p);
++                    e.patch(jDoneN, e.p);
++                };
++                const auto emitQueueQ = [&](uint32_t lat) {
++                    e.movMR32(kRbx, oFdivVal, kRax);
++                    e.movRM(kRsi, kRbx, oCyc);
++                    e.leaRM(kRsi, kRsi, static_cast<int32_t>(lat));
++                    e.movMR(kRbx, oFdivR, kRsi);
++                    e.movM8I(kRbx, oFdivV, 1u);
++                    e.movM32I(kRbx, oFdivDi, 0u);
++                    e.cmpM0R(kR14, kRbx);
++                    uint8_t *const jOwn = e.jcc(kCcNE);
++                    e.cmpRM0(kRsi, kR15);
++                    uint8_t *const jGe = e.jcc(kCcAE);
++                    e.movM0R(kR15, kRsi);
++                    e.patch(jGe, e.p);
++                    uint8_t *const jAfter = e.jmp();
++                    e.patch(jOwn, e.p);
++                    e.movM0R(kR14, kRbx);
++                    e.xorRR32(kRcx);
++                    e.movM0R(kR15, kRcx);
++                    e.patch(jAfter, e.p);
++                    e.movM8I(kRbx, oVbv, 0u);
++                };
++                const auto emitDivHelper = [&]() { callH(hDivQ, d.lower, 0u); };
++                if (funct2 == 0x38u) // DIV: native when den != 0
++                {
++                    e.movRM32(kRax, kRbx, oVf + vfS * 16 + fsf * 4);
++                    emitNormEax();
++                    e.movdFromEax(0);
++                    e.movRM32(kRax, kRbx, oVf + vfT * 16 + ftf * 4);
++                    emitNormEax();
++                    e.b(0xA9); e.d32(0x7FFFFFFFu); // test eax, mantissa|exp
++                    uint8_t *const jSlow = e.jcc(kCcE);
++                    e.movdFromEax(1);
++                    e.sseRR(0xF3, 0x5E, 0, 1); // divss xmm0, xmm1
++                    e.movdToEax(0);
++                    emitNormEax();
++                    emitQueueQ(7u);
++                    uint8_t *const jDone = e.jmp();
++                    e.patch(jSlow, e.p);
++                    emitDivHelper();
++                    e.patch(jDone, e.p);
++                }
++                else if (funct2 == 0x39u) // SQRT: native when val >= 0
++                {
++                    e.movRM32(kRax, kRbx, oVf + vfT * 16 + ftf * 4);
++                    emitNormEax();
++                    e.b(0xA9); e.d32(0x80000000u);
++                    uint8_t *const jSlow = e.jcc(kCcNE);
++                    e.movdFromEax(0);
++                    e.sseRR(0xF3, 0x51, 0, 0); // sqrtss xmm0, xmm0
++                    e.movdToEax(0);
++                    emitNormEax();
++                    emitQueueQ(7u);
++                    uint8_t *const jDone = e.jmp();
++                    e.patch(jSlow, e.p);
++                    emitDivHelper();
++                    e.patch(jDone, e.p);
++                }
++                else // RSQRT: native when radicand > 0
++                {
++                    e.movRM32(kRax, kRbx, oVf + vfT * 16 + ftf * 4);
++                    emitNormEax();
++                    e.b(0xA9); e.d32(0x7FFFFFFFu);
++                    uint8_t *const jSlow1 = e.jcc(kCcE);
++                    e.b(0xA9); e.d32(0x80000000u);
++                    uint8_t *const jSlow2 = e.jcc(kCcNE);
++                    e.movdFromEax(1);
++                    e.sseRR(0xF3, 0x51, 1, 1); // sqrtss xmm1, xmm1
++                    e.movRM32(kRax, kRbx, oVf + vfS * 16 + fsf * 4);
++                    emitNormEax();
++                    e.movdFromEax(0);
++                    e.sseRR(0xF3, 0x5E, 0, 1); // divss xmm0, xmm1
++                    e.movdToEax(0);
++                    emitNormEax();
++                    emitQueueQ(13u);
++                    uint8_t *const jDone = e.jmp();
++                    e.patch(jSlow1, e.p);
++                    e.patch(jSlow2, e.p);
++                    emitDivHelper();
++                    e.patch(jDone, e.p);
++                }
 +            }
 +            else if (d.iBit || !emitLower(d, idx))
 +            {
@@ -6384,7 +6783,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
          while (readyCycle > m_cycle)
          {
              if (readyCycle >= budgetEnd)
-@@ -1655,21 +5497,20 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1655,21 +5879,20 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                  break;
              }
              advanceTo(readyCycle);
@@ -6413,7 +6812,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
          }
  
          const VfAccess upperWrite = decoded.upperUsage.vfWrite;
-@@ -1683,16 +5524,19 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1683,16 +5906,19 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          float newLowerVf[4]{};
          float oldAcc[4]{};
          float newAcc[4]{};
@@ -6440,7 +6839,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
              float immediate = 0.0f;
              std::memcpy(&immediate, &decoded.lower, sizeof(immediate));
              m_state.i = normalizeOperand(immediate);
-@@ -1704,26 +5548,34 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1704,26 +5930,34 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
              std::memcpy(oldVf,
                          m_state.vf[decoded.upperVfShadowReg],
                          sizeof(oldVf));
@@ -6479,7 +6878,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
          if (hasUpperWrite)
          {
              std::memcpy(newUpperVf, m_state.vf[upperWrite.reg], sizeof(newUpperVf));
-@@ -1764,6 +5616,45 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1764,6 +5998,45 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          }
  
          markPairWrites(decoded);
@@ -6525,7 +6924,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
          if (writtenVi != 0u && decoded.lowerUsage.delaysNextBranchRead)
              recordViWriteForBranch(writtenVi, oldVi);
  
-@@ -1819,11 +5710,45 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1819,11 +6092,45 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
              m_pendingHaltT = tHalt;
          }
  
@@ -6572,7 +6971,7 @@ index f19e281f18c51e5e328b265ac10996e5391122cc..269dbb92a0052d713d5e6e5e0b68ad9c
      if (programEnded)
      {
          flushPipelines();
-@@ -1832,6 +5757,63 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1832,6 +6139,63 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          m_pendingHaltD = false;
          m_pendingHaltT = false;
      }
@@ -6829,10 +7228,10 @@ index 94be78914e25b111ee593160fb287d8b4618f0f2..7a21595a9800e01dbbdf7605e186eae9
              default:
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl b/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
 new file mode 100644
-index 0000000000000000000000000000000000000000..11fe48500c554022390f68cb6fcf337fc8d9ec9b
+index 0000000000000000000000000000000000000000..f0bdf106e4cda03b6c405fc5dac4053aaf6f4261
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,289 @@
 +// ps2_vu1_native.inl - PS2X_VU1_NATIVE: x86-64 code for the VU1 block executor's blocks.
 +// Included inside an anonymous namespace of ps2_vu1_core.cpp (no CMake change needed).
 +//
@@ -6915,7 +7314,8 @@ index 0000000000000000000000000000000000000000..11fe48500c554022390f68cb6fcf337f
 +thread_local Vu1CodeArena tl_vu1Arena;
 +
 +enum : int { kRax = 0, kRcx = 1, kRdx = 2, kRbx = 3, kRsp = 4, kRbp = 5, kRsi = 6, kRdi = 7, kR12 = 12, kR13 = 13, kR14 = 14, kR15 = 15 };
-+enum : uint8_t { kCcB = 0x2, kCcAE = 0x3, kCcE = 0x4, kCcNE = 0x5, kCcBE = 0x6, kCcA = 0x7 };
++enum : uint8_t { kCcB = 0x2, kCcAE = 0x3, kCcE = 0x4, kCcNE = 0x5, kCcBE = 0x6, kCcA = 0x7,
++                 kCcS = 0x8, kCcNS = 0x9, kCcL = 0xC, kCcGE = 0xD, kCcLE = 0xE, kCcG = 0xF };
 +
 +struct Vu1Emit
 +{
@@ -7007,6 +7407,9 @@ index 0000000000000000000000000000000000000000..11fe48500c554022390f68cb6fcf337f
 +    // ---- a few more GPR forms ----
 +    void addRaxI32(uint32_t imm) { b(0x48); b(0x05); d32(imm); }
 +    void andEaxI32(uint32_t imm) { b(0x25); d32(imm); }
++    void orEaxI32(uint32_t imm) { b(0x0D); d32(imm); }
++    void cmpEaxI32(uint32_t imm) { b(0x3D); d32(imm); }
++    void seteAl() { b(0x0F); b(0x94); b(0xC0); }
 +    void movEdxEax() { b(0x89); b(0xC2); }
 +    void orM0Eax(int base) { rex(false, 0, base); b(0x09); b(static_cast<uint8_t>(base & 7)); } // or dword [base], eax
 +    void lockIncM0(int base) { b(0xF0); rex(true, 0, base); b(0xFF); b(static_cast<uint8_t>(base & 7)); } // lock inc qword [base]

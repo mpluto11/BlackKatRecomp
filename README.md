@@ -91,6 +91,8 @@ cmake --build build/linux-release
 
 Release builds leave interprocedural optimization off (`-DBKR_ENABLE_LTO=OFF`). Upstream enables it, and linking this tree with LTO wants several extra gigabytes of RAM. Turn it on only if the machine has that headroom.
 
+Profile-guided optimisation is opt-in and is not part of the `linux-release` preset. See [docs/pgo.md](docs/pgo.md) and `tools/pgo.sh`.
+
 If `VITASDK` is set in the environment, the top-level CMake unsets it for the host build. PS2Recomp would otherwise pick up the Vita toolchain.
 
 Debian/Ubuntu package names differ (`ninja-build`, `pkg-config`, `p7zip-full`, and the `libavcodec-dev` / `libavformat-dev` / `libavutil-dev` / `libswresample-dev` / `libswscale-dev` split of FFmpeg). Arch ships those headers in `ffmpeg`.

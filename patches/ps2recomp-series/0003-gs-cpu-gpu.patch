@@ -712,10 +712,10 @@ index 0000000000000000000000000000000000000000..4b4349b20667c701c9e54d6ec909a9a6
 +    }
 +}
 diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd6c6e5ce7 100644
+index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c9dc417b1 100644
 --- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-@@ -1,6 +1,28 @@
+@@ -1,8 +1,31 @@
 +#include <cstdlib>
 +#include "runtime/ps2_savestate.h"
  #include "runtime/gs/gs_frontend.h"
@@ -743,8 +743,11 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
 +#include "../ps2_vu1_async.h"
  #include "runtime/ps2_memory.h"
  #include <atomic>
++extern std::atomic<uint64_t> g_ps2xVsyncTick;
  #include <algorithm>
-@@ -111,6 +133,868 @@ GS::GS()
+ #include <cmath>
+ #include <cstdio>
+@@ -111,6 +134,868 @@ GS::GS()
      reset();
  }
  
@@ -1613,7 +1616,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
  void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
  {
      m_localMemoryStorage = vram;
-@@ -118,8 +1002,132 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
+@@ -118,8 +1003,132 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
      m_privRegs = privRegs;
      if (!m_backend)
          m_backend = std::make_unique<GSCpuBackend>();
@@ -1746,7 +1749,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
  }
  
  void GS::reset()
-@@ -206,6 +1214,8 @@ void GS::snapshotVRAM()
+@@ -206,6 +1215,8 @@ void GS::snapshotVRAM()
      std::vector<uint8_t> snapshot;
      m_backend->Sync(GSSyncReason::DebugReadback);
      m_backend->SnapshotVram(snapshot);
@@ -1755,7 +1758,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
      std::lock_guard<std::mutex> lock(m_snapshotMutex);
      m_displaySnapshot.swap(snapshot);
  }
-@@ -524,6 +1534,100 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
+@@ -524,6 +1535,100 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
      return request;
  }
  
@@ -1856,7 +1859,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
  void GS::latchHostPresentationFrame()
  {
      GSPresentationRequest request{};
-@@ -548,9 +1652,17 @@ void GS::latchHostPresentationFrame()
+@@ -548,9 +1653,17 @@ void GS::latchHostPresentationFrame()
              m_backend->Flush();
              m_backend->Sync(GSSyncReason::Presentation);
              frame = m_backend->Present(request);
@@ -1874,7 +1877,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
      const bool hasFrame = static_cast<bool>(frame);
      const uint32_t displayFbp = frame.displayFbp;
      const uint32_t sourceFbp = frame.sourceFbp;
-@@ -559,7 +1671,15 @@ void GS::latchHostPresentationFrame()
+@@ -559,7 +1672,15 @@ void GS::latchHostPresentationFrame()
      const bool usedPreferred = frame.usedPreferred;
      {
          std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
@@ -1891,7 +1894,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
          m_hostPresentationWidth = width;
          m_hostPresentationHeight = height;
          m_hostPresentationDisplayFbp = displayFbp;
-@@ -570,9 +1690,103 @@ void GS::latchHostPresentationFrame()
+@@ -570,9 +1691,103 @@ void GS::latchHostPresentationFrame()
  
      if (hasFrame)
      {
@@ -1995,7 +1998,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
  }
  
  bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
-@@ -610,7 +1824,8 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+@@ -610,7 +1825,8 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
      outPixels.resize(packedRowBytes * static_cast<size_t>(outHeight));
      if (outWidth != 0u && outHeight != 0u)
      {
@@ -2005,7 +2008,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
          for (uint32_t y = 0; y < outHeight; ++y)
          {
              const size_t srcOffset = static_cast<size_t>(y) * sourceRowBytes;
-@@ -640,6 +1855,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+@@ -640,6 +1856,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
  
  void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -2013,7 +2016,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      if (!data || sizeBytes < 16 || !m_backend)
          return;
-@@ -930,7 +2146,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -930,7 +2147,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
          GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
          vtx.x = static_cast<float>(x) / 16.0f;
          vtx.y = static_cast<float>(y) / 16.0f;
@@ -2022,7 +2025,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
          vtx.r = m_curR;
          vtx.g = m_curG;
          vtx.b = m_curB;
-@@ -967,7 +2183,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -967,7 +2184,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
          GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
          vtx.x = static_cast<float>(x) / 16.0f;
          vtx.y = static_cast<float>(y) / 16.0f;
@@ -2031,7 +2034,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
          vtx.r = m_curR;
          vtx.g = m_curG;
          vtx.b = m_curB;
-@@ -1001,7 +2217,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -1001,7 +2218,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
          GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
          vtx.x = static_cast<float>(lo & 0xFFFF) / 16.0f;
          vtx.y = static_cast<float>((lo >> 32) & 0xFFFF) / 16.0f;
@@ -2040,7 +2043,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
          vtx.r = m_curR;
          vtx.g = m_curG;
          vtx.b = m_curB;
-@@ -1032,7 +2248,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -1032,7 +2249,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
          GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
          vtx.x = static_cast<float>(lo & 0xFFFF) / 16.0f;
          vtx.y = static_cast<float>((lo >> 32) & 0xFFFF) / 16.0f;
@@ -2049,7 +2052,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
          vtx.r = m_curR;
          vtx.g = m_curG;
          vtx.b = m_curB;
-@@ -1062,6 +2278,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -1062,6 +2279,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
  
  void GS::writeRegister(uint8_t regAddr, uint64_t value)
  {
@@ -2057,7 +2060,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      writeRegisterUnlocked(regAddr, value);
  }
-@@ -1240,6 +2457,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1240,6 +2458,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
          t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
          t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
          t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
@@ -2066,7 +2069,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
          m_backend->LoadClut(t, m_texclut);
          break;
      }
-@@ -1271,6 +2490,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1271,6 +2491,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
          t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
          t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
          t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
@@ -2075,7 +2078,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
          m_backend->LoadClut(t, m_texclut);
          break;
      }
-@@ -1384,6 +2605,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1384,6 +2606,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
      case GS_REG_TRXDIR:
      {
          m_trxdir = static_cast<uint32_t>(value & 0x3);
@@ -2084,7 +2087,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
  
          if (m_backend)
          {
-@@ -1392,6 +2615,19 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1392,6 +2616,19 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
              command.trxpos = m_trxpos;
              command.trxreg = m_trxreg;
              command.direction = m_trxdir;
@@ -2104,7 +2107,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
              m_backend->BeginTransfer(command);
          }
          recordTransferDebugEventUnlocked();
-@@ -1413,6 +2649,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1413,6 +2650,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
          m_fogB = static_cast<uint8_t>((value >> 16) & 0xFFu);
          break;
      case GS_REG_TEXFLUSH:
@@ -2113,7 +2116,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
          if (m_backend)
              m_backend->TextureFlush();
          break;
-@@ -1477,6 +2715,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1477,6 +2716,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
      }
      case GS_REG_FINISH:
      {
@@ -2122,7 +2125,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
          if (m_backend)
          {
              m_backend->Flush();
-@@ -1525,10 +2765,73 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1525,10 +2766,73 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
      recordRegisterDebugEventUnlocked(regAddr, value);
  }
  
@@ -2196,7 +2199,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
  
      PS2_IF_AGRESSIVE_LOGS({
          const uint32_t debugIndex = s_debugGsVertexKickCount.fetch_add(1, std::memory_order_relaxed);
-@@ -1576,10 +2879,207 @@ void GS::vertexKick(bool drawing)
+@@ -1576,10 +2880,207 @@ void GS::vertexKick(bool drawing)
      if (drawing && m_backend)
      {
          GSPrimitiveBatch batch = buildDrawBatch(needed);
@@ -2404,7 +2407,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
  
      switch (m_prim.type)
      {
-@@ -1608,9 +3108,26 @@ void GS::vertexKick(bool drawing)
+@@ -1608,9 +3109,26 @@ void GS::vertexKick(bool drawing)
      }
  }
  
@@ -2431,7 +2434,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
          m_backend->UploadImage(data, sizeBytes);
  }
  
-@@ -1629,6 +3146,7 @@ bool GS::clearActiveFramebuffer(uint32_t rgba)
+@@ -1629,6 +3147,7 @@ bool GS::clearActiveFramebuffer(uint32_t rgba)
  
  uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
  {
@@ -2439,7 +2442,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
  }
-@@ -1698,7 +3216,13 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
+@@ -1698,7 +3217,13 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
      const uint64_t tex1 = batch.state.context.tex1;
      const uint8_t mmag = static_cast<uint8_t>((tex1 >> 5u) & 0x1u);
      const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
@@ -2454,7 +2457,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
      return batch;
  }
  
-@@ -1734,3 +3258,6 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
+@@ -1734,3 +3259,6 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
          m_hasPreferredDisplaySource = true;
      }
  }
@@ -2463,10 +2466,10 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..0760344c16e27f30d81e5cebf074e8dd
 +#include "gs_gpu_backend.inl"
 diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_backend.inl b/ps2xRuntime/src/lib/gs/gs_gpu_backend.inl
 new file mode 100644
-index 0000000000000000000000000000000000000000..69bf03d54ed46d0486c9bae701a57399b47ae4fe
+index 0000000000000000000000000000000000000000..e27bc99c9555cf2e2cb5751fb6a2d55b5817083e
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_gpu_backend.inl
-@@ -0,0 +1,2265 @@
+@@ -0,0 +1,2443 @@
 +// gs_gpu_backend.inl - opt-in OpenGL 3.3 GS renderer (PS2X_GS_GPU=1), stage one.
 +//
 +// Included at the end of gs_frontend.cpp (instead of being its own translation unit) so
@@ -4367,7 +4370,184 @@ index 0000000000000000000000000000000000000000..69bf03d54ed46d0486c9bae701a57399
 +            logOnce("PABE ignored", k.alpha);
 +    }
 +
++
++    void dump2bc0Gl(const DrawKey &k)
++    {
++        // Hitch-tolerant one-shot: read dest Z and colour just before the 2bc0 overlay is drawn.
++        const char *pre = std::getenv("PS2X_GL_DUMP2BC0");
++        if (!pre || !pre[0]) pre = std::getenv("PS2X_VK_DUMP2BC0");
++        static int done = 0, minF = 0, lastF = -999;
++        static int minV = -1;
++        if (!minF)
++        {
++            if (const char *e = std::getenv("PS2X_VK_DUMP2BC0_FRAME")) minF = std::max(1, std::atoi(e));
++            else minF = 300;
++        }
++        if (minV < 0)
++        {
++            minV = 0;
++            if (const char *e = std::getenv("PS2X_DUMP2BC0_VSYNC")) minV = std::max(0, std::atoi(e));
++        }
++        if (!pre || !pre[0] || done >= 8) return;
++        if (minV > 0)
++        {
++            if (::g_ps2xVsyncTick.load(std::memory_order_relaxed) < (uint64_t)minV) return;
++        }
++        else if ((int)m_presents < minF) return;
++        if (!k.tme || k.tex0.tbp0 != 0x2bc0u) return;
++        if (done > 0 && (int)m_presents < lastF + 15) return;
++        ++done;
++        lastF = (int)m_presents;
++        const uint32_t S = (uint32_t)std::max(m_scale, 1);
++        const uint32_t dw = 640u * S, dh = 448u * S;
++        std::vector<float> depth((size_t)dw * dh);
++        std::vector<uint8_t> color((size_t)dw * dh * 4u);
++        gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, m_drawFbo);
++        gl.glReadPixels(0, 0, (GLsizei)dw, (GLsizei)dh, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
++        gl.glReadPixels(0, 0, (GLsizei)dw, (GLsizei)dh, GL_RGBA, GL_UNSIGNED_BYTE, color.data());
++        float bx0 = 1e30f, bx1 = -1e30f, by0 = 1e30f, by1 = -1e30f, bz0 = 1e30f, bz1 = -1e30f;
++        const size_t nvB = m_verts.size() / kFloatsPerVertex;
++        for (size_t i = 0; i < nvB; ++i)
++        {
++            const float *v = &m_verts[i * kFloatsPerVertex];
++            bx0 = std::min(bx0, v[0]); bx1 = std::max(bx1, v[0]);
++            by0 = std::min(by0, v[1]); by1 = std::max(by1, v[1]);
++            bz0 = std::min(bz0, v[2]); bz1 = std::max(bz1, v[2]);
++        }
++        std::fprintf(stderr, "[gs:gl:dump2bc0] f=%llu n=%zu xy=(%.1f..%.1f,%.1f..%.1f) z=(%.0f..%.0f)\n",
++                     (unsigned long long)m_presents, nvB, bx0, bx1, by0, by1, bz0, bz1);
++        char path[512];
++        const unsigned long long fr = (unsigned long long)m_presents;
++        std::snprintf(path, sizeof(path), "%s_gl_f%llu_depth.ppm", pre, fr);
++        double mn = 1e9, mx = -1e9, sum = 0; uint32_t n = 0, n0 = 0;
++        if (FILE *fp = std::fopen(path, "wb"))
++        {
++            std::fprintf(fp, "P6\n640 448\n255\n");
++            for (uint32_t y = 0; y < 448; ++y)
++                for (uint32_t x = 0; x < 640; ++x)
++                {
++                    const float z = depth[(y * S + S / 2u) * dw + (x * S + S / 2u)];
++                    const double zi = std::max(0.0, (double)z * 4294967296.0);
++                    mn = std::min(mn, zi); mx = std::max(mx, zi); sum += zi; ++n;
++                    if (zi == 0) ++n0;
++                    const int g = (int)std::min(255.0, zi / 256.0);
++                    const uint8_t px[3] = {(uint8_t)g, (uint8_t)g, (uint8_t)g};
++                    std::fwrite(px, 1, 3, fp);
++                }
++            std::fclose(fp);
++        }
++        std::fprintf(stderr, "[gs:gl:dump2bc0] %s zint min=%.0f max=%.0f mean=%.0f n0=%u nverts=%zu\n",
++                     path, mn, mx, n ? sum / n : 0, n0, m_verts.size() / kFloatsPerVertex);
++        std::snprintf(path, sizeof(path), "%s_gl_f%llu_precolor.ppm", pre, fr);
++        if (FILE *fp = std::fopen(path, "wb"))
++        {
++            std::fprintf(fp, "P6\n640 448\n255\n");
++            for (uint32_t y = 0; y < 448; ++y)
++                for (uint32_t x = 0; x < 640; ++x)
++                {
++                    const uint8_t *p = color.data() + ((y * S + S / 2u) * dw + (x * S + S / 2u)) * 4u;
++                    std::fwrite(p, 1, 3, fp);
++                }
++            std::fclose(fp);
++        }
++        auto edge = [](float ax, float ay, float bx, float by, float cx, float cy) {
++            return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
++        };
++        auto wzAt = [&](float px, float py, float &outZ) -> bool {
++            const size_t nv = m_verts.size() / kFloatsPerVertex;
++            for (size_t t = 0; t + 2 < nv; t += 3)
++            {
++                const float *a = &m_verts[t * kFloatsPerVertex];
++                const float *b = &m_verts[(t + 1) * kFloatsPerVertex];
++                const float *c = &m_verts[(t + 2) * kFloatsPerVertex];
++                const float x0 = a[0], y0 = a[1], z0 = std::min(a[2], 65535.0f);
++                const float x1 = b[0], y1 = b[1], z1 = std::min(b[2], 65535.0f);
++                const float x2 = c[0], y2 = c[1], z2 = std::min(c[2], 65535.0f);
++                const float area = edge(x0, y0, x1, y1, x2, y2);
++                if (std::fabs(area) < 1e-8f) continue;
++                const float w0 = edge(x1, y1, x2, y2, px, py) / area;
++                const float w1 = edge(x2, y2, x0, y0, px, py) / area;
++                const float w2 = edge(x0, y0, x1, y1, px, py) / area;
++                if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
++                outZ = w0 * z0 + w1 * z1 + w2 * z2;
++                return true;
++            }
++            return false;
++        };
++        std::fprintf(stderr, "[gs:gl:dump2bc0] wz/dest");
++        for (uint32_t y : {180u, 220u, 260u, 300u, 340u})
++            for (uint32_t x : {40u, 100u, 160u, 240u, 320u})
++            {
++                const float z = depth[(y * S + S / 2u) * dw + (x * S + S / 2u)];
++                const double zi = std::max(0.0, (double)z * 4294967296.0);
++                float wz = 0;
++                if (wzAt((float)x + 0.5f, (float)y + 0.5f, wz))
++                    std::fprintf(stderr, " (%u,%u)wz=%.0f dest=%.0f %s", x, y, (double)wz, zi,
++                                 ((double)wz + 1e-3 >= zi) ? "PASS" : "fail");
++                else
++                    std::fprintf(stderr, " (%u,%u)nocov dest=%.0f", x, y, zi);
++            }
++        std::fprintf(stderr, "\n");
++        static const bool s_fullZpass = std::getenv("PS2X_VK_DUMP2BC0_ZPASS") != nullptr;
++        if (s_fullZpass && nvB >= 3)
++        {
++            const uint32_t ow = 640, oh = 448;
++            const size_t ntri = nvB / 3u;
++            std::vector<uint8_t> cov((size_t)ow * oh * 3u, 0);
++            std::vector<uint8_t> hit((size_t)ow * oh, 0);
++            uint32_t pass0 = 0, passG = 0, fail = 0, cover = 0;
++            for (size_t t = 0; t + 2 < nvB; t += 3)
++            {
++                const float *a = &m_verts[t * kFloatsPerVertex];
++                const float *b = &m_verts[(t + 1) * kFloatsPerVertex];
++                const float *c = &m_verts[(t + 2) * kFloatsPerVertex];
++                const float x0 = a[0], y0 = a[1], z0 = std::min(a[2], 65535.0f);
++                const float x1 = b[0], y1 = b[1], z1 = std::min(b[2], 65535.0f);
++                const float x2 = c[0], y2 = c[1], z2 = std::min(c[2], 65535.0f);
++                const float area = edge(x0, y0, x1, y1, x2, y2);
++                if (std::fabs(area) < 1e-8f) continue;
++                const int xmin = std::max(0, (int)std::floor(std::min({x0, x1, x2})));
++                const int xmax = std::min((int)ow - 1, (int)std::ceil(std::max({x0, x1, x2})));
++                const int ymin = std::max(0, (int)std::floor(std::min({y0, y1, y2})));
++                const int ymax = std::min((int)oh - 1, (int)std::ceil(std::max({y0, y1, y2})));
++                if (xmin > xmax || ymin > ymax) continue;
++                for (int y = ymin; y <= ymax; ++y)
++                    for (int x = xmin; x <= xmax; ++x)
++                    {
++                        const float px = (float)x + 0.5f, py = (float)y + 0.5f;
++                        const float w0 = edge(x1, y1, x2, y2, px, py) / area;
++                        const float w1 = edge(x2, y2, x0, y0, px, py) / area;
++                        const float w2 = edge(x0, y0, x1, y1, px, py) / area;
++                        if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
++                        const float wz = w0 * z0 + w1 * z1 + w2 * z2;
++                        const float zb = depth[((uint32_t)y * S + S / 2u) * dw + ((uint32_t)x * S + S / 2u)];
++                        const double zi = std::max(0.0, (double)zb * 4294967296.0);
++                        const bool ge = (double)wz + 1e-3 >= zi;
++                        const size_t i = (size_t)y * ow + (size_t)x;
++                        if (!hit[i]) { hit[i] = 1; ++cover; }
++                        uint8_t *p = &cov[i * 3];
++                        if (ge)
++                        {
++                            if (zi <= 0.5) { p[2] = 255; p[0] = p[1] = 40; ++pass0; }
++                            else { p[0] = 255; p[1] = 30; p[2] = 30; ++passG; }
++                        }
++                        else { p[1] = 180; p[0] = p[2] = 20; ++fail; }
++                    }
++            }
++            std::snprintf(path, sizeof(path), "%s_gl_f%llu_zpass.ppm", pre, fr);
++            if (FILE *fp = std::fopen(path, "wb"))
++            {
++                std::fprintf(fp, "P6\n%u %u\n255\n", ow, oh);
++                std::fwrite(cov.data(), 1, cov.size(), fp);
++                std::fclose(fp);
++            }
++            std::fprintf(stderr, "[gs:gl:dump2bc0] zpass cover=%u passOverGeo=%u passOverZero=%u fail=%u ntri=%zu\n",
++                         cover, passG, pass0, fail, ntri);
++        }
++    }
++
 +    void flushDraws()
++
 +    {
 +        if (m_verts.empty())
 +            return;
@@ -4548,6 +4728,7 @@ index 0000000000000000000000000000000000000000..69bf03d54ed46d0486c9bae701a57399
 +        gl.glUniform1i(u.uAref, aref);
 +
 +        gl.glUniform1i(u.uAtInv, 0);
++        if (k.tme && k.tex0.tbp0 == 0x2bc0u) dump2bc0Gl(k);
 +        gl.glColorMask(wr, wg, wb, wa);
 +        gl.glDepthMask(zwrite ? GL_TRUE : GL_FALSE);
 +        gl.glDrawArrays(mode, 0, count);
