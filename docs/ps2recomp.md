@@ -51,6 +51,7 @@ If a future pin replaces those `CMAKE_SOURCE_DIR` uses with paths relative to th
 - `-msse4.1` is added for x86_64 in the top-level listfile. Upstream's Ubuntu workflow passes the same flag as `CMAKE_C_FLAGS` / `CMAKE_CXX_FLAGS`.
 - `PS2X_BUILD_STUDIO` and `PS2X_BUILD_TEST` default off.
 - `BKR_ENABLE_LTO` defaults off. Upstream's `EnableFastReleaseMode` sets `INTERPROCEDURAL_OPTIMIZATION_RELEASE` on the recompiler, analyzer, and runtime. The overlay walk clears that property unless the option is on.
+- `BLACKKAT_PGO` defaults off (empty). Set `generate` or `use` for an opt-in PGO build; the `linux-release` preset does not set it. See [pgo.md](pgo.md) and `tools/pgo.sh`.
 - FFmpeg is found with `pkg-config` (`libavcodec`, `libavformat`, `libavutil`, `libswresample`, `libswscale`). On Arch/CachyOS those headers are in the `ffmpeg` package.
 - Raylib 5.5, Dear ImGui, rlImGui, ELFIO, toml11, fmt, libdwarf, and rabbitizer are fetched by PS2Recomp's CMake at configure time. The first configure needs network access and a working `git`.
 - Clang links the libstdc++ of the GCC install it selects. A missing `libstdc++.so` on that path fails the compiler probe with `cannot find -lstdc++`.

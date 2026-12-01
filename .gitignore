@@ -56,3 +56,7 @@ register_functions.cpp
 *.bak
 ps2_log.txt
 ramdump_*.bin
+
+# Profile-guided optimisation data. Never commit raw or merged profiles.
+*.profraw
+*.profdata
