@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <sstream>
+#include <unordered_map>
 #include <thread>
 #include <vector>
 #include <atomic>
@@ -383,13 +384,14 @@ extern "C"
 }
 // Debug: BLACKKAT_KEYSCRIPT="7000:x:200,8500:down:150,9000:x+e:300" presses key(s) at absolute
 // times (ms since start), held for the given ms. Keys: x z c v enter up down left right space
-// q e lshift rshift tab w a s d f8 f9; '+' joins keys pressed together.
+// q e lshift rshift tab w a s d f8 f9 rctrl i j k l; '+' joins keys pressed together.
 static int blackkatKeyCode(const std::string &t)
 {
     static const std::pair<const char *, int> m[] = {{"x", 88}, {"z", 90}, {"c", 67}, {"v", 86}, {"enter", 257},
         {"up", 265}, {"down", 264}, {"left", 263}, {"right", 262}, {"space", 32}, {"q", 81}, {"e", 69},
         {"lshift", 340}, {"rshift", 344}, {"tab", 258}, {"w", 87}, {"a", 65}, {"s", 83}, {"d", 68},
-        {"f8", 297}, {"f9", 298}};
+        {"f8", 297}, {"f9", 298}, {"rctrl", 345}, {"r3", 345},
+        {"i", 73}, {"j", 74}, {"k", 75}, {"l", 76}};
     for (const auto &kv : m)
         if (t == kv.first)
             return kv.second;
@@ -431,19 +433,52 @@ static void blackkatStartKeyScript()
         BlackkatGlfwKeyFun cb = glfwSetKeyCallback(win, nullptr);
         glfwSetKeyCallback(win, cb);
         if (!cb) { std::cerr << "[keyscript] no raylib key callback" << std::endl; return; }
+        // Wall-clock steps are scheduled at absolute times so holds can overlap
+        // (a long 2000:e:15000 used to block later rctrl/stick steps until it ended).
+        struct Ev { int t; int key; int delta; };
+        std::vector<Ev> evs;
+        std::vector<Step> vsSteps;
         for (const Step &st : steps)
         {
-            if (st.vsync)
+            if (st.vsync) { vsSteps.push_back(st); continue; }
+            for (int k : st.keys)
             {
-                while (g_ps2xVsyncTick.load(std::memory_order_relaxed) < static_cast<uint64_t>(st.at))
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                std::cerr << "[keyscript] vsync=" << g_ps2xVsyncTick.load(std::memory_order_relaxed) << " (target " << st.at << ") press";
+                evs.push_back({st.at, k, +1});
+                evs.push_back({st.at + std::max(0, st.hold), k, -1});
             }
-            else
+        }
+        std::sort(evs.begin(), evs.end(), [](const Ev &a, const Ev &b) {
+            return a.t != b.t ? a.t < b.t : a.delta > b.delta; // presses before releases at the same t
+        });
+        std::unordered_map<int, int> held;
+        auto apply = [&](int key, int delta)
+        {
+            int &c = held[key];
+            const int was = c;
+            c += delta;
+            if (c < 0) c = 0;
+            if (was <= 0 && c > 0) cb(win, key, 0, 1, 0);
+            else if (was > 0 && c == 0) cb(win, key, 0, 0, 0);
+        };
+        size_t i = 0;
+        while (i < evs.size())
+        {
+            const int t = evs[i].t;
+            std::this_thread::sleep_until(t0 + std::chrono::milliseconds(t));
+            std::cerr << "[keyscript] t=" << t;
+            while (i < evs.size() && evs[i].t == t)
             {
-                std::this_thread::sleep_until(t0 + std::chrono::milliseconds(st.at));
-                std::cerr << "[keyscript] t=" << st.at << " press";
+                std::cerr << (evs[i].delta > 0 ? " press" : " release") << " " << evs[i].key;
+                apply(evs[i].key, evs[i].delta);
+                ++i;
             }
+            std::cerr << std::endl;
+        }
+        for (const Step &st : vsSteps)
+        {
+            while (g_ps2xVsyncTick.load(std::memory_order_relaxed) < static_cast<uint64_t>(st.at))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::cerr << "[keyscript] vsync=" << g_ps2xVsyncTick.load(std::memory_order_relaxed) << " (target " << st.at << ") press";
             for (int k : st.keys) { std::cerr << " " << k; cb(win, k, 0, 1, 0); }
             std::cerr << std::endl;
             std::this_thread::sleep_for(std::chrono::milliseconds(st.hold));
