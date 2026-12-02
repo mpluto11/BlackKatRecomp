@@ -24,6 +24,7 @@
 #include <atomic>
 #include <time.h>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -1564,6 +1565,15 @@ namespace
     constexpr uint32_t kPerspective = 0x001530D8u;
     PS2Runtime::RecompiledFunction g_origPerspective = nullptr;
     float g_wsXScale = 1.0f;
+    // BLACKKAT_WS_RTT selects which extra 0x1530D8 cameras also get hor+. The water
+    // samples the 256x256 reflection RTT projectively in screen space, so that camera
+    // must use the same x-scale as the main view or reflections come out too wide.
+    //   default / "1" / "all": scale every camera (256x256 reflection + 640x640 pass)
+    //   "0": main 640x448 only (reflections too wide)
+    //   "256": main + 256x256 only
+    //   "640": main + 640x640 only
+    bool g_wsScale256 = true;
+    bool g_wsScale640 = true;
     void blackkatPerspective(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         static const int s_logMax = []() { const char *e = std::getenv("BLACKKAT_WS_LOG"); return e ? std::atoi(e) : 0; }();
@@ -1577,7 +1587,15 @@ namespace
         float m00 = 0.0f, m11 = 0.0f;
         std::memcpy(&m00, p, 4);
         std::memcpy(&m11, p + 20, 4);
-        if (g_wsXScale != 1.0f)
+        // Hor+ (m00 *= 0.75) for the main 4:3 display camera (sx=640, sy=448) and, by
+        // default, the 256x256 water-reflection RTT (ra=0x1032bc) so projective water
+        // sampling keeps the same horizontal FOV. The 640x640 pass (ra=0x103380) is
+        // also scaled by default; BLACKKAT_WS_RTT=256 or =640 selects one extra camera.
+        const bool mainCam = (sx >= 639.0f && sx <= 641.0f && sy >= 447.0f && sy <= 449.0f);
+        const bool is256 = (sx >= 255.0f && sx <= 257.0f && sy >= 255.0f && sy <= 257.0f);
+        const bool is640 = (sx >= 639.0f && sx <= 641.0f && sy >= 639.0f && sy <= 641.0f);
+        const bool applyHor = (g_wsXScale != 1.0f) && (mainCam || (is256 && g_wsScale256) || (is640 && g_wsScale640));
+        if (applyHor)
         {
             const float v = m00 * g_wsXScale;
             std::memcpy(p, &v, 4);
@@ -1585,8 +1603,10 @@ namespace
         if (s_n < s_logMax)
         {
             ++s_n;
-            std::fprintf(stderr, "[ws] persp #%d ra=%x m=%x fov=%g sx=%g sy=%g near=%g far=%g m00=%g -> %g m11=%g\n", s_n, ra, m, fov, sx, sy, zn, zf,
-                         m00, m00 * g_wsXScale, m11);
+            const float outM00 = applyHor ? m00 * g_wsXScale : m00;
+            const char *tag = mainCam ? "" : (applyHor ? " (rtt hor+)" : " (no hor+)");
+            std::fprintf(stderr, "[ws] persp #%d ra=%x m=%x fov=%g sx=%g sy=%g near=%g far=%g m00=%g -> %g m11=%g%s\n", s_n, ra, m, fov, sx, sy, zn, zf,
+                         m00, outM00, m11, tag);
         }
     }
 
@@ -1751,6 +1771,147 @@ namespace
             smoothCommit(g_smoothPending);
     }
 
+
+    // ---- Item collide / despawn / sea-height log (BLACKKAT_ITEMLOG=1) -------------------
+    // 0x1C9678 Item_Class ship-collision / pickup dispatch ("Sea Battle: Player 1 ship collided
+    // with an item!"), 0x1C9578 "Deleting item", 0x1C8E68 sea/land fly-up + water-height,
+    // 0x21FFB8 AVATAR_COLLISION_RESULT_OBJECT_FULLY_TAKEN (ship instant-used). 0x101990 is the
+    // game's stubbed printf (saves args and returns 0); when ITEMLOG is on we also print formats
+    // that mention items / pickups / overboard.
+    PS2Runtime::RecompiledFunction g_origItemCollide = nullptr;
+    PS2Runtime::RecompiledFunction g_origItemDelete = nullptr;
+    PS2Runtime::RecompiledFunction g_origItemSea = nullptr;
+    PS2Runtime::RecompiledFunction g_origItemTaken = nullptr;
+    PS2Runtime::RecompiledFunction g_origGuestPrintf = nullptr;
+
+    static void itemLogFields(uint8_t *rdram, uint32_t obj, const char *tag, uint32_t ra)
+    {
+        auto rd32 = [&](uint32_t a) {
+            uint32_t v = 0;
+            if (uint8_t *p = getMemPtr(rdram, a))
+                std::memcpy(&v, p, 4);
+            return v;
+        };
+        auto rdf = [&](uint32_t a) {
+            float v = 0.f;
+            if (uint8_t *p = getMemPtr(rdram, a))
+                std::memcpy(&v, p, 4);
+            return v;
+        };
+        auto rd8 = [&](uint32_t a) {
+            uint8_t v = 0;
+            if (uint8_t *p = getMemPtr(rdram, a))
+                v = *p;
+            return v;
+        };
+        if (!obj)
+        {
+            std::fprintf(stderr, "[itemlog] %s obj=0 ra=%08x\n", tag, ra);
+            return;
+        }
+        std::fprintf(stderr,
+                     "[itemlog] %s obj=%08x ra=%08x xyz=(%.3f,%.3f,%.3f) "
+                     "f94=%u f95=%u f96=%u p90=%08x p98=%08x p220=%08x "
+                     "st230=%u st234=%u st238=%u t25C=%u st26C=%u vptr=%08x\n",
+                     tag, obj, ra, rdf(obj + 0xBCu), rdf(obj + 0xC0u), rdf(obj + 0xC4u),
+                     rd8(obj + 0x94u), rd8(obj + 0x95u), rd8(obj + 0x96u),
+                     rd32(obj + 0x90u), rd32(obj + 0x98u), rd32(obj + 0x220u),
+                     rd32(obj + 0x230u), rd32(obj + 0x234u), rd32(obj + 0x238u),
+                     rd32(obj + 0x25Cu), rd32(obj + 0x26Cu), rd32(obj));
+    }
+
+    void blackkatItemCollide(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static uint32_t n = 0;
+        if (n < 120u)
+        {
+            ++n;
+            itemLogFields(rdram, getRegU32(ctx, 4), "collide", getRegU32(ctx, 31));
+        }
+        if (g_origItemCollide)
+            g_origItemCollide(rdram, ctx, runtime);
+    }
+
+    void blackkatItemDelete(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static uint32_t n = 0;
+        if (n < 80u)
+        {
+            ++n;
+            itemLogFields(rdram, getRegU32(ctx, 4), "delete", getRegU32(ctx, 31));
+        }
+        if (g_origItemDelete)
+            g_origItemDelete(rdram, ctx, runtime);
+    }
+
+    void blackkatItemSea(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static uint32_t n = 0;
+        static auto t0 = std::chrono::steady_clock::now();
+        static uint32_t lastBurst = 0;
+        ++n;
+        const auto now = std::chrono::steady_clock::now();
+        const double el = std::chrono::duration<double>(now - t0).count();
+        const uint32_t burst = static_cast<uint32_t>(el / 2.0);
+        if (n <= 24u || burst != lastBurst)
+        {
+            if (burst != lastBurst)
+                lastBurst = burst;
+            char tag[32];
+            std::snprintf(tag, sizeof(tag), "sea#%u", n);
+            itemLogFields(rdram, getRegU32(ctx, 4), tag, getRegU32(ctx, 31));
+        }
+        if (g_origItemSea)
+            g_origItemSea(rdram, ctx, runtime);
+    }
+
+    void blackkatItemTaken(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static uint32_t n = 0;
+        if (n < 80u)
+        {
+            ++n;
+            itemLogFields(rdram, getRegU32(ctx, 4), "taken", getRegU32(ctx, 31));
+        }
+        if (g_origItemTaken)
+            g_origItemTaken(rdram, ctx, runtime);
+    }
+
+    void blackkatGuestPrintf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t fmtAddr = getRegU32(ctx, 4);
+        if (const uint8_t *p = getMemPtr(rdram, fmtAddr))
+        {
+            char buf[160];
+            std::size_t i = 0;
+            for (; i + 1 < sizeof(buf) && p[i]; ++i)
+            {
+                const char c = static_cast<char>(p[i]);
+                buf[i] = (c == '\r' || c == '\n') ? ' ' : c;
+            }
+            buf[i] = 0;
+            const bool interesting =
+                std::strstr(buf, "item") || std::strstr(buf, "Item") || std::strstr(buf, "ITEM") ||
+                std::strstr(buf, "pickup") || std::strstr(buf, "PICKUP") ||
+                std::strstr(buf, "overboard") || std::strstr(buf, "OVERBOARD") ||
+                std::strstr(buf, "Delet") || std::strstr(buf, "collided");
+            if (interesting)
+            {
+                static uint32_t n = 0;
+                if (n < 200u)
+                {
+                    ++n;
+                    std::fprintf(stderr, "[guestprintf] a0=\"%s\" a1=%08x a2=%08x\n",
+                                 buf, getRegU32(ctx, 5), getRegU32(ctx, 6));
+                }
+            }
+        }
+        if (g_origGuestPrintf)
+            g_origGuestPrintf(rdram, ctx, runtime);
+        else
+            ctx->pc = getRegU32(ctx, 31);
+    }
+
     void applyBlackKatNtscU(PS2Runtime &runtime)
     {
         const bool padOk = runtime.replaceFunction(kScePadPortOpen, &blackkatScePadPortOpen);
@@ -1861,10 +2022,31 @@ namespace
                 ::setenv("PS2X_WS_VU1_PROGS", "1840,19d0,1b60", 0);
                 ::setenv("PS2X_WS_VU1_XSCALE", sc, 0);
             }
+            // BLACKKAT_WS_RTT: default / "1" / "all" scale every 0x1530D8 camera (needed for
+            // projective water sampling). "0" = main only; "256" / "640" = main + that RTT only.
+            g_wsScale256 = true;
+            g_wsScale640 = true;
+            if (const char *rtt = std::getenv("BLACKKAT_WS_RTT"); rtt && rtt[0])
+            {
+                if (rtt[0] == '0' && rtt[1] == '\0')
+                {
+                    g_wsScale256 = false;
+                    g_wsScale640 = false;
+                }
+                else if (std::strcmp(rtt, "256") == 0)
+                    g_wsScale640 = false;
+                else if (std::strcmp(rtt, "640") == 0)
+                    g_wsScale256 = false;
+                // "1" / "all" / anything else: keep both on
+            }
+            std::cerr << "[blackkat] widescreen RTT hor+ 256=" << (g_wsScale256 ? "on" : "off")
+                      << " 640=" << (g_wsScale640 ? "on" : "off")
+                      << " (BLACKKAT_WS_RTT=0|256|640|1)" << std::endl;
             g_origPerspective = runtime.lookupFunction(kPerspective);
             const bool ok = g_origPerspective && runtime.replaceFunction(kPerspective, &blackkatPerspective);
             std::cerr << "[blackkat] widescreen 16:9: perspective@0x1530D8 x-scale " << g_wsXScale << " "
-                      << (ok ? "bound" : "FAILED") << ", present aspect " << std::getenv("PS2X_PRESENT_ASPECT") << std::endl;
+                      << (ok ? "bound" : "FAILED") << ", present aspect " << std::getenv("PS2X_PRESENT_ASPECT")
+                      << (g_wsScale256 && g_wsScale640 ? ", all RTT scaled" : (g_wsScale256 || g_wsScale640 ? ", some RTT scaled" : ", RTT unscaled")) << std::endl;
         }
         // Vsync poll 0x188F60: fast-path + EE-cycle yield (PS2X_VSYNC_YIELD=0 disables).
         g_flOrigVsPoll = runtime.lookupFunction(0x00188F60u);
@@ -1991,6 +2173,25 @@ namespace
             std::cerr << "[smooth] camera interpolation on (look-at@0x152E60 " << (okL ? "bound" : "FAILED")
                       << ", camera@0x102B18 " << (okC ? "bound" : "FAILED")
                       << "); present warp in the host; set BLACKKAT_120FPS=1 for 120 Hz presents" << std::endl;
+        }
+
+        if (const char *il = std::getenv("BLACKKAT_ITEMLOG"); il && il[0] == '1')
+        {
+            g_origItemCollide = runtime.lookupFunction(0x001C9678u);
+            g_origItemDelete = runtime.lookupFunction(0x001C9578u);
+            g_origItemSea = runtime.lookupFunction(0x001C8E68u);
+            g_origItemTaken = runtime.lookupFunction(0x0021FFB8u);
+            g_origGuestPrintf = runtime.lookupFunction(0x00101990u);
+            const bool c = g_origItemCollide && runtime.replaceFunction(0x001C9678u, &blackkatItemCollide);
+            const bool d = g_origItemDelete && runtime.replaceFunction(0x001C9578u, &blackkatItemDelete);
+            const bool s = g_origItemSea && runtime.replaceFunction(0x001C8E68u, &blackkatItemSea);
+            const bool t = g_origItemTaken && runtime.replaceFunction(0x0021FFB8u, &blackkatItemTaken);
+            const bool p = g_origGuestPrintf && runtime.replaceFunction(0x00101990u, &blackkatGuestPrintf);
+            std::cerr << "[itemlog] collide@0x1C9678 " << (c ? "bound" : "FAILED")
+                      << ", delete@0x1C9578 " << (d ? "bound" : "FAILED")
+                      << ", sea@0x1C8E68 " << (s ? "bound" : "FAILED")
+                      << ", taken@0x21FFB8 " << (t ? "bound" : "FAILED")
+                      << ", printf@0x101990 " << (p ? "bound" : "FAILED") << std::endl;
         }
     }
 }

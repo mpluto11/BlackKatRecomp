@@ -1399,10 +1399,10 @@ index 0000000000000000000000000000000000000000..4f0f41808c086852a54442839fe68f93
 +    }
 diff --git a/ps2xRuntime/src/lib/gs/gs_vk_render.inl b/ps2xRuntime/src/lib/gs/gs_vk_render.inl
 new file mode 100644
-index 0000000000000000000000000000000000000000..977f9a6b79ad2b2e37beadc5c094dd977342784d
+index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe429caa5cd
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_vk_render.inl
-@@ -0,0 +1,1858 @@
+@@ -0,0 +1,2025 @@
 +// Vulkan GS renderer (Phase 3 steps 3-6). Textually #included INSIDE class VkVramMirror (gs_vk_vram.inl) so it
 +// shares the VRAM buffer, LUTs, descriptor set, command buffer and mutex: uploads (compute) and draws (graphics)
 +// are recorded into one command stream in GS event order.
@@ -1647,6 +1647,28 @@ index 0000000000000000000000000000000000000000..977f9a6b79ad2b2e37beadc5c094dd97
 +    // vk18: reseed a stale target: only the uploaded rows (PS2X_VK_STALEFULL=1: whole target, old behaviour)
 +    void reseedStaleLocked(uint64_t key, RTarget &t)
 +    {
++        // The 256x256 water reflection (fbp 0x17e, tbp 0x2fc0, key 0097e) is marked stale
++        // by a host->VRAM upload of the same 256x256 buffer about every 4 frames, then a
++        // single translucent 64x64 sprite (tbp 0x3660) is blended over it. seedLocked would
++        // replace the hi-res RT with a 1x upscale of that (often static) upload, so a later
++        // water sample can show a different/older reflection while the main view is still.
++        // Default: clear stale and keep the hi-res image. PS2X_VK_RTT_RESEED=1 restores
++        // the old seed-from-upload behaviour.
++        // Opt-in only. This is unproven against pair3: 0x17e is a 64x64 sparkle over a
++        // static EE upload, not the mirrored scene (that is fbp 0x46 fbw=4, warped to 0x15e).
++        // PS2X_VK_RTT_KEEP17E=1 keeps the hi-res 17e image instead of seeding from the upload.
++        static const bool s_keep17e = [] { const char *e = std::getenv("PS2X_VK_RTT_KEEP17E"); return e && e[0] == '1'; }();
++        if (s_keep17e && t.w == 256u && (key & 0x1FFu) == 0x17eu)
++        {
++            static const bool s_rttLogS = [] { const char *e = std::getenv("PS2X_VK_RTTLOG"); return e && e[0] && e[0] != '0'; }();
++            if (s_rttLogS)
++                std::fprintf(stderr, "[gs:vk:rtt] f%llu skip-reseed key %05llx w%u drawF=%llu lo=%u hi=%u\n",
++                             (unsigned long long)(m_rFrames + 1), (unsigned long long)key, t.w,
++                             (unsigned long long)t.drawF, t.drawLo, t.drawHi);
++            t.stale = false;
++            t.staleLo = 0xFFFFFFFFu; t.staleHi = 0;
++            return;
++        }
 +        static const bool s_full = std::getenv("PS2X_VK_STALEFULL") && std::getenv("PS2X_VK_STALEFULL")[0] == '1';
 +        t.stale = false;
 +        const uint32_t lo = t.staleLo, hi = t.staleHi;
@@ -2096,18 +2118,55 @@ index 0000000000000000000000000000000000000000..977f9a6b79ad2b2e37beadc5c094dd97
 +            if (umax > static_cast<float>(t.w) || ro + static_cast<uint64_t>(std::ceil(vmax)) > t.hiRows) continue;
 +            if (!best || t.seq > best->seq) { best = &t; key = kv.first; rowOff = static_cast<uint32_t>(ro); }
 +        }
-+        if (!best) return false;
++        if (!best)
++        {
++            static const bool s_aliasLog0 = [] { const char *e = std::getenv("PS2X_VK_ALIASLOG"); return e && e[0] && e[0] != '0'; }();
++            if (s_aliasLog0 && (c.tex0.tbp0 == 0x8c0u || c.tex0.tbp0 == 0x2bc0u))
++                std::fprintf(stderr, "[gs:vk:alias] f%llu tex %x/%u MISS no-target uv %.1f,%.1f-%.1f,%.1f\n",
++                             (unsigned long long)(m_rFrames + 1), c.tex0.tbp0, c.tex0.tbw, umin, vmin, umax, vmax);
++            return false;
++        }
 +        // vk19: a wrapped read covers the whole texture; only take it from the target when those rows were drawn there
 +        // in the last game frame (not seeded from VRAM, e.g. a 1x upload + sprite into memory a reflection target spans)
-+        if (widened && (best->drawF + 2u < m_rFrames + 1u || rowOff < best->drawLo || rowOff + static_cast<uint32_t>(std::ceil(vmax)) > best->drawHi)) return false;
++        const bool wrapReject = widened && (best->drawF + 2u < m_rFrames + 1u || rowOff < best->drawLo || rowOff + static_cast<uint32_t>(std::ceil(vmax)) > best->drawHi);
 +        const uint64_t b0 = tb, b1 = tb + static_cast<uint64_t>(best->w) * 4u * static_cast<uint64_t>(std::ceil(vmax));
++        uint64_t newerKey = 0;
++        uint32_t newerW = 0;
++        uint64_t newerSeq = 0, newerDrawF = 0;
 +        for (auto &kv : m_colorT)
 +        {   // a newer target drew over the same memory: VRAM (merged) is the authority
 +            if (kv.first == key || kv.second.seq <= best->seq || !kv.second.hiRows) continue;
 +            const uint32_t op = (kv.first >> 15) & 0x3Fu, obpp = (op == GS_PSM_CT16 || op == GS_PSM_CT16S) ? 2u : 4u;
 +            const uint64_t ob = static_cast<uint64_t>(kv.first & 0x1FFu) * 8192u, oe = ob + static_cast<uint64_t>(kv.second.w) * kv.second.hiRows * obpp;
-+            if (ob < b1 && b0 < oe) return false;
++            if (ob < b1 && b0 < oe) { newerKey = kv.first; newerW = kv.second.w; newerSeq = kv.second.seq; newerDrawF = kv.second.drawF; break; }
 +        }
++        // Default: a this-frame same-width target is not invalidated by a different-width
++        // alias at the same FBP (fbp 0x46 fbw=4 vs fbw=10). VRAM can only hold one page
++        // layout, so falling back after a 01446 write-back would make the 8c0/4 warp sample
++        // the 640-wide main frame as a 256-wide reflection (taller/shifted island, missing
++        // ship). PS2X_VK_RTT_ALIAS=0 restores the old "any newer overlap → VRAM" rule.
++        static const bool s_oldAlias = [] { const char *e = std::getenv("PS2X_VK_RTT_ALIAS"); return e && e[0] == '0'; }();
++        static const bool s_aliasLog = [] { const char *e = std::getenv("PS2X_VK_ALIASLOG"); return e && e[0] && e[0] != '0'; }();
++        const bool thisF = best->drawF == m_rFrames + 1;
++        const bool overlapNewer = newerKey != 0;
++        const bool sameW = newerW == best->w;
++        bool reject = wrapReject || overlapNewer;
++        const char *why = wrapReject ? "wrap-stale" : overlapNewer ? "overlap-newer" : "hit";
++        if (reject && !s_oldAlias && thisF && !(overlapNewer && sameW))
++        {
++            reject = false;
++            why = wrapReject ? "hit-this-frame-wrap" : "hit-keep-this-frame";
++        }
++        if (s_aliasLog && (c.tex0.tbp0 == 0x8c0u || c.tex0.tbp0 == 0x2bc0u || (key & 0x1FFu) == 0x46u || reject))
++            std::fprintf(stderr, "[gs:vk:alias] f%llu tex %x/%u %s key %05llx row %u w%u drawF=%llu lo=%u hi=%u draws=%llu seq=%llu stale=%u dirty=%u..%u thisF=%u overlap=%05llx ow%u oseq=%llu odrawF=%llu wrap=%u\n",
++                         (unsigned long long)(m_rFrames + 1), c.tex0.tbp0, c.tex0.tbw, why, (unsigned long long)key, rowOff, best->w,
++                         (unsigned long long)best->drawF, best->drawLo, best->drawHi, (unsigned long long)best->draws, (unsigned long long)best->seq,
++                         (unsigned)best->stale, best->dirtyLo, best->dirtyRows, (unsigned)thisF,
++                         (unsigned long long)newerKey, newerW, (unsigned long long)newerSeq, (unsigned long long)newerDrawF, (unsigned)wrapReject);
++        if (reject && c.tex0.tbp0 == 0x8c0u && tbw == 4u)
++            std::fprintf(stderr, "[gs:vk:alias] SUSPICIOUS warp-vram f%llu why=%s key %05llx overlap=%05llx thisF=%u\n",
++                         (unsigned long long)(m_rFrames + 1), why, (unsigned long long)key, (unsigned long long)newerKey, (unsigned)thisF);
++        if (reject) return false;
 +        return true;
 +    }
 +    static bool s_vkNoRtt() { static const bool v = [] { const char *e = std::getenv("PS2X_VK_SCALE_RTT"); return e && e[0] == '0'; }(); return v; }
@@ -2143,6 +2202,50 @@ index 0000000000000000000000000000000000000000..977f9a6b79ad2b2e37beadc5c094dd97
 +        }
 +        if (hit.empty()) return;
 +        std::sort(hit.begin(), hit.end());
++        {
++            // Default: if a this-frame target is the newest writer at an FBP, do not write
++            // back an older different-width alias (640-wide 01446 vs 256-wide 00846) — that
++            // would clobber VRAM with the wrong page layout before the warp reads 8c0/4.
++            // PS2X_VK_RTT_ALIAS=0 keeps the old write-everything-oldest-first behaviour.
++            static const bool s_oldAliasWb = [] { const char *e = std::getenv("PS2X_VK_RTT_ALIAS"); return e && e[0] == '0'; }();
++            static const bool s_aliasLogWb = [] { const char *e = std::getenv("PS2X_VK_ALIASLOG"); return e && e[0] && e[0] != '0'; }();
++            if (!s_oldAliasWb)
++            {
++                const uint64_t curF = m_rFrames + 1;
++                hit.erase(std::remove_if(hit.begin(), hit.end(), [&](const std::pair<uint64_t, uint64_t> &h) {
++                    for (auto &kv : m_colorT)
++                    {
++                        if (kv.second.drawF != curF) continue;
++                        if ((kv.first & 0x1FFu) != (h.second & 0x1FFu)) continue;
++                        if (((kv.first >> 9) & 0x3Fu) == ((h.second >> 9) & 0x3Fu)) continue;
++                        if (kv.second.seq <= h.first) continue;
++                        if (s_aliasLogWb)
++                            std::fprintf(stderr, "[gs:vk:alias] f%llu wb-skip %05llx seq %llu (kept this-frame %05llx seq %llu)\n",
++                                         (unsigned long long)curF, (unsigned long long)h.second, (unsigned long long)h.first,
++                                         (unsigned long long)kv.first, (unsigned long long)kv.second.seq);
++                        return true;
++                    }
++                    return false;
++                }), hit.end());
++            }
++            if (s_aliasLogWb && !hit.empty())
++            {
++                bool interesting = false;
++                for (auto &h : hit) if ((h.second & 0x1FFu) == 0x46u || (h.second & 0x1FFu) == 0x15eu) interesting = true;
++                if (interesting)
++                {
++                    std::fprintf(stderr, "[gs:vk:alias] f%llu wb-range %llx-%llx hits %zu:", (unsigned long long)(m_rFrames + 1),
++                                 (unsigned long long)tb, (unsigned long long)te, hit.size());
++                    for (auto &h : hit)
++                    {
++                        const RTarget &x = m_colorT[h.second];
++                        std::fprintf(stderr, " %05llx w%u dirty %u..%u seq %llu drawF=%llu", (unsigned long long)h.second, x.w,
++                                     x.dirtyLo, x.dirtyRows, (unsigned long long)x.seq, (unsigned long long)x.drawF);
++                    }
++                    std::fprintf(stderr, "\n");
++                }
++            }
++        }
 +        for (auto &h : hit)
 +        {
 +            RTarget &t = m_colorT[h.second];
@@ -2677,7 +2780,20 @@ index 0000000000000000000000000000000000000000..977f9a6b79ad2b2e37beadc5c094dd97
 +        RTarget *ct = target(ckey, W, false);
 +        RTarget *zt = target(zkey, m_zshare ? 1024u : W, true);
 +        if (!ct || !zt) { ++m_rs.skipped; return; }
-+        if (ct->stale) reseedStaleLocked(ckey, *ct);
++        if (ct->stale)
++        {
++            static const bool s_rttLog2 = [] { const char *e = std::getenv("PS2X_VK_RTTLOG"); return e && e[0] && e[0] != '0'; }();
++            if (s_rttLog2)
++                std::fprintf(stderr, "[gs:vk:rtt] f%llu reseed-on-draw key %05llx w%u drawF=%llu lo=%u hi=%u draws=%llu prims=%u verts=%zu fbp=%x tbp=%x typ=%u tme=%u abe=%u alpha=%llx test=%llx fbmsk=%x bbox %d,%d-%d,%d tw%u th%u v0 %.1f,%.1f v1 %.1f,%.1f rgba %u,%u,%u,%u\n",
++                             (unsigned long long)(m_rFrames + 1), (unsigned long long)ckey, ct->w,
++                             (unsigned long long)ct->drawF, ct->drawLo, ct->drawHi, (unsigned long long)ct->draws,
++                             (unsigned)b.primCount, nverts, c.frame.fbp, c.tex0.tbp0, (unsigned)type,
++                             (unsigned)st.prim.tme, (unsigned)st.prim.abe, (unsigned long long)c.alpha, (unsigned long long)c.test, c.frame.fbmsk,
++                             b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3], st.textureWidth, st.textureHeight,
++                             verts[0].x, verts[0].y, (nverts>1?verts[1].x:0.f), (nverts>1?verts[1].y:0.f),
++                             verts[0].r, verts[0].g, verts[0].b, verts[0].a);
++            reseedStaleLocked(ckey, *ct);
++        }
 +        if (!m_noSeed && !m_noWb && !m_noXsync && (m_curC != ckey || !m_rendering))
 +        {   // another target (different width/format) drew into this target's memory since: merge through VRAM
 +            const uint32_t kp = (ckey >> 15) & 0x3Fu, bpp = (kp == GS_PSM_CT16 || kp == GS_PSM_CT16S) ? 2u : 4u;
@@ -2694,9 +2810,37 @@ index 0000000000000000000000000000000000000000..977f9a6b79ad2b2e37beadc5c094dd97
 +            }
 +            if (other)
 +            {
++                // Different-width aliases (fbp 0x46 fbw=4 vs 10) share VRAM but not page layout.
++                // Seeding the current target from a write-back of the other width replaces a good
++                // hi-res image with a mis-swizzled 1x copy. Default: write back for the VRAM
++                // mirror, but keep this target's image (the 256 pass will clear and redraw).
++                // PS2X_VK_RTT_ALIAS=0 restores seed-from-VRAM.
++                static const bool s_oldAliasM = [] { const char *e = std::getenv("PS2X_VK_RTT_ALIAS"); return e && e[0] == '0'; }();
++                static const bool s_aliasLogM = [] { const char *e = std::getenv("PS2X_VK_ALIASLOG"); return e && e[0] && e[0] != '0'; }();
++                bool diffWidthOnly = !s_oldAliasM;
++                if (diffWidthOnly)
++                {
++                    for (auto &kv : m_colorT)
++                    {
++                        if (kv.first == ckey || kv.second.seq <= ct->seq || !kv.second.hiRows) continue;
++                        const uint32_t op = (kv.first >> 15) & 0x3Fu, obpp = (op == GS_PSM_CT16 || op == GS_PSM_CT16S) ? 2u : 4u;
++                        const uint64_t ob = static_cast<uint64_t>(kv.first & 0x1FFu) * 8192u, oe = ob + static_cast<uint64_t>(kv.second.w) * kv.second.hiRows * obpp;
++                        if (!(ob < end && base < oe)) continue;
++                        if (kv.second.w == ct->w && ((kv.first >> 9) & 0x3Fu) == ((ckey >> 9) & 0x3Fu)) { diffWidthOnly = false; break; }
++                    }
++                }
 +                writeBackRangeLocked(base, end);
-+                seedLocked(ckey, *ct, rows);
-+                ++m_rs.xsync;
++                if (diffWidthOnly)
++                {
++                    if (s_aliasLogM)
++                        std::fprintf(stderr, "[gs:vk:alias] f%llu merge-skip-seed key %05llx w%u (diff-width alias)\n",
++                                     (unsigned long long)(m_rFrames + 1), (unsigned long long)ckey, ct->w);
++                }
++                else
++                {
++                    seedLocked(ckey, *ct, rows);
++                    ++m_rs.xsync;
++                }
 +            }
 +        }
 +        uint32_t rttCW = 0, rttCH = 0;
@@ -2751,7 +2895,22 @@ index 0000000000000000000000000000000000000000..977f9a6b79ad2b2e37beadc5c094dd97
 +            }
 +            if (rttHit)
 +            {
-+                const RTarget &rt = m_colorT[rkey];
++                RTarget &rt = m_colorT[rkey];
++                // A host->VRAM upload or L2L into this target marks it stale. Water (tbp 0x2fc0,
++                // the 256x256 reflection at fbp 0x17e) used to keep sampling the pre-upload
++                // hi-res image, so one present could show a different/stale reflection while
++                // the main view stayed still. Default: reseed from VRAM (the upload result)
++                // before sampling. PS2X_VK_RTT_STALE=1 restores the old serve-stale behaviour.
++                static const bool s_keepStale = [] { const char *e = std::getenv("PS2X_VK_RTT_STALE"); return e && e[0] == '1'; }();
++                static const bool s_rttLog = [] { const char *e = std::getenv("PS2X_VK_RTTLOG"); return e && e[0] && e[0] != '0'; }();
++                const bool wasStale = rt.stale;
++                if (wasStale && !s_keepStale)
++                    reseedStaleLocked(rkey, rt);
++                if (s_rttLog && (wasStale || c.tex0.tbp0 == 0x2fc0u || c.tex0.tbp0 == 0x2bc0u || c.tex0.tbp0 == 0x8c0u))
++                    std::fprintf(stderr, "[gs:vk:rtt] f%llu tex %x/%u hit key %05llx row %u stale=%u reseed=%u drawF=%llu lo=%u hi=%u draws=%llu\n",
++                                 (unsigned long long)(m_rFrames + 1), c.tex0.tbp0, c.tex0.tbw, (unsigned long long)rkey, rowOff,
++                                 (unsigned)wasStale, (unsigned)(wasStale && !s_keepStale), (unsigned long long)rt.drawF,
++                                 rt.drawLo, rt.drawHi, (unsigned long long)rt.draws);
 +                rttCW = std::min<uint32_t>({rt.w, static_cast<uint32_t>(tw), m_rttW / m_scale});
 +                rttCH = std::min<uint32_t>({rt.h - rowOff, static_cast<uint32_t>(th), m_rttH / m_scale});
 +                endRenderingLocked();
@@ -2788,6 +2947,14 @@ index 0000000000000000000000000000000000000000..977f9a6b79ad2b2e37beadc5c094dd97
 +            dump2bc0Locked(zt, ct, verts, nverts, ofx, ofy);
 +        }
 +        ct->lastF = m_rFrames + 1; ++ct->draws; ct->seq = ++m_drawSeq;
++        if (c.frame.fbp == 0x17eu)
++        {
++            static const bool s_rttLogD = [] { const char *e = std::getenv("PS2X_VK_RTTLOG"); return e && e[0] && e[0] != '0'; }();
++            if (s_rttLogD)
++                std::fprintf(stderr, "[gs:vk:rtt] f%llu draw-17e key %05llx prims=%u verts=%zu tbp=%x typ=%u tme=%u abe=%u draws=%llu\n",
++                             (unsigned long long)(m_rFrames + 1), (unsigned long long)ckey, (unsigned)b.primCount, nverts,
++                             c.tex0.tbp0, (unsigned)type, (unsigned)st.prim.tme, (unsigned)st.prim.abe, (unsigned long long)ct->draws);
++        }
 +        if (!m_rendering || m_curC != ckey || m_curZ != zkey || m_curOff != off)
 +        {
 +            endRenderingLocked();
@@ -3263,10 +3430,10 @@ index 0000000000000000000000000000000000000000..977f9a6b79ad2b2e37beadc5c094dd97
 +    VkPipelineCache m_pcache = VK_NULL_HANDLE;
 diff --git a/ps2xRuntime/src/lib/gs/gs_vk_vram.inl b/ps2xRuntime/src/lib/gs/gs_vk_vram.inl
 new file mode 100644
-index 0000000000000000000000000000000000000000..e400143e7156ac740b8ef42df9d3a98d4486dbe0
+index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb1690997ac78
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_vk_vram.inl
-@@ -0,0 +1,1151 @@
+@@ -0,0 +1,1163 @@
 +// Vulkan PS2 VRAM mirror (Phase 3 step 2), #included by gs_vk_backend.cpp inside its anonymous namespace.
 +// 4 MB device-local buffer = GS local memory. Host->local uploads are swizzled on the GPU by gs_vk_swizzle.comp;
 +// an "own" buffer (same size) records which bits were last written by an upload. Draws, clears, local->local
@@ -4049,6 +4216,18 @@ index 0000000000000000000000000000000000000000..e400143e7156ac740b8ef42df9d3a98d
 +                ++m_dispatches;
 +                m_uploadBytes += len;
 +                postUploadLocked(txB, txE);
++                {
++                    static const bool s_rttLog3 = [] { const char *e = std::getenv("PS2X_VK_RTTLOG"); return e && e[0] && e[0] != '0'; }();
++                    if (s_rttLog3 && (m_tx.bitbltbuf.dbp == 0x2fc0u || m_tx.bitbltbuf.dbp == 0x2bc0u || m_tx.bitbltbuf.dbp == 0x17eu))
++                    {
++                        uint64_t h = 1469598103934665603ull;
++                        const uint8_t *src = m_txBytes.data() + startByte;
++                        for (unsigned i = 0; i < (unsigned)len; ++i) { h ^= src[i]; h *= 1099511628211ull; }
++                        std::fprintf(stderr, "[gs:vk:tx] f%llu upload dbp=%x dbw=%u dpsm=%x ds=%u,%u size %ux%u bytes=%u hash=%016llx\n",
++                                     (unsigned long long)(m_rFrames + 1), m_tx.bitbltbuf.dbp, m_tx.bitbltbuf.dbw, m_tx.bitbltbuf.dpsm,
++                                     m_tx.trxpos.dsax, m_tx.trxpos.dsay, rrw, rrh, (unsigned)len, (unsigned long long)h);
++                    }
++                }
 +                // remember for the round-trip check (32/16/8-bit sources only, first 4096 pixels)
 +                m_rtPc = pc;
 +                m_rtValid = true;

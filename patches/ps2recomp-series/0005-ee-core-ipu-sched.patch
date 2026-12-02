@@ -3055,7 +3055,7 @@ index 0000000000000000000000000000000000000000..fc88922a4a5a4899d27fd820706d089e
 +    return out;
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
-index 8590f1424bd31e23feeb8cd04f6683766043ba8c..521b23ddb42f12e27763840c20ee6ae2a3a6471a 100644
+index 8590f1424bd31e23feeb8cd04f6683766043ba8c..080c0ca4f3441288b4aeb730f21599832b28ba75 100644
 --- a/ps2xRuntime/src/lib/ps2_pad.cpp
 +++ b/ps2xRuntime/src/lib/ps2_pad.cpp
 @@ -1,6 +1,34 @@
@@ -3093,7 +3093,7 @@ index 8590f1424bd31e23feeb8cd04f6683766043ba8c..521b23ddb42f12e27763840c20ee6ae2
  
  namespace
  {
-@@ -23,9 +51,515 @@ namespace
+@@ -23,9 +51,516 @@ namespace
      constexpr uint16_t PAD_L1 = 0x0400u;
      constexpr uint16_t PAD_R2 = 0x0200u;
      constexpr uint16_t PAD_L2 = 0x0100u;
@@ -3184,6 +3184,7 @@ index 8590f1424bd31e23feeb8cd04f6683766043ba8c..521b23ddb42f12e27763840c20ee6ae2
 +        chk(IsKeyDown(KEY_RIGHT_SHIFT), PAD_R2);
 +        chk(IsKeyDown(KEY_ENTER) || IsKeyDown(KEY_KP_ENTER), PAD_START);
 +        chk(IsKeyDown(KEY_TAB), PAD_SELECT);
++        chk(IsKeyDown(KEY_RIGHT_CONTROL), PAD_R3);
 +        return p;
 +    }
 +
@@ -3610,7 +3611,7 @@ index 8590f1424bd31e23feeb8cd04f6683766043ba8c..521b23ddb42f12e27763840c20ee6ae2
  {
      if (!data || size < 32)
          return false;
-@@ -37,89 +571,172 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -37,89 +572,181 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
      data[3] = 0xFF;
      data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
  
@@ -3723,7 +3724,7 @@ index 8590f1424bd31e23feeb8cd04f6683766043ba8c..521b23ddb42f12e27763840c20ee6ae2
 +        for (int i = 0; i < 4; ++i)
 +            if (std::fabs(ax[i]) > std::fabs(best[i]))
 +                best[i] = ax[i];
-     }
++    }
 +    for (int i = 0; i < 4; ++i)
 +        data[4 + i] = useV2 ? v2.sticks[i] : axisToByte(best[i]);
 +
@@ -3731,7 +3732,16 @@ index 8590f1424bd31e23feeb8cd04f6683766043ba8c..521b23ddb42f12e27763840c20ee6ae2
 +    // whenever gamepad 0 existed).
 +    uint16_t kbPressed = 0;
 +    if (!(padExclusive() && (gpMask & 1u)))
++    {
 +        kbPressed = readKeyboardPressed();
++        // I/K/J/L = right-stick up/down/left/right (keyscript camera orbit).
++        const bool ru = IsKeyDown(KEY_I), rd = IsKeyDown(KEY_K), rl = IsKeyDown(KEY_J), rr = IsKeyDown(KEY_L);
++        if (ru || rd || rl || rr)
++        {
++            data[4] = axisToByte((rr ? 1.0f : 0.0f) - (rl ? 1.0f : 0.0f));
++            data[5] = axisToByte((rd ? 1.0f : 0.0f) - (ru ? 1.0f : 0.0f));
++        }
+     }
  
 +    const uint16_t pressed = static_cast<uint16_t>(gpPressed | kbPressed);
 +    const uint16_t btns = static_cast<uint16_t>(~pressed);
