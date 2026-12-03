@@ -73,6 +73,9 @@ Ps2xSmoothCam g_ps2xSmoothPrev{}, g_ps2xSmoothCurr{};
 std::atomic<uint64_t> g_ps2xSmoothSeq{0};
 std::atomic<double> g_ps2xSmoothTCurr{0}, g_ps2xSmoothTPrev{0};
 int g_ps2xSmoothOn = 0;
+extern float g_ps2xRdFx, g_ps2xRdFy; // PS2X_RD (gs_vk_backend.cpp)
+struct Ps2xRdCamRec { std::atomic<uint64_t> seq{0}; float c[6] = {}; };
+extern Ps2xRdCamRec g_ps2xRdCams[256]; // PS2X_RD: committed cameras by sequence number
 extern std::atomic<uint64_t> g_ps2xVsyncTick;
 
 // Phase 0a draw tagging (PS2X_DRAWTAG=1), defined in the ps2xRuntime library.
@@ -1600,6 +1603,13 @@ namespace
             const float v = m00 * g_wsXScale;
             std::memcpy(p, &v, 4);
         }
+        if (mainCam)
+        {   // PS2X_RD: main camera projection in pixels for the renderer's re-projection
+            float mo = 0.0f;
+            std::memcpy(&mo, p, 4);
+            g_ps2xRdFx = mo * 4096.0f;
+            g_ps2xRdFy = m11 * 4096.0f;
+        }
         if (s_n < s_logMax)
         {
             ++s_n;
@@ -1700,6 +1710,13 @@ namespace
         g_ps2xSmoothTPrev.store(g_ps2xSmoothTCurr.load(std::memory_order_relaxed), std::memory_order_relaxed);
         g_ps2xSmoothTCurr.store(now, std::memory_order_relaxed);
         const uint64_t seq = g_ps2xSmoothSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+        {
+            Ps2xRdCamRec &r = g_ps2xRdCams[seq & 255u];
+            r.seq.store(0, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
+            r.c[0] = c.ex; r.c[1] = c.ey; r.c[2] = c.ez; r.c[3] = c.ax; r.c[4] = c.ay; r.c[5] = c.az;
+            r.seq.store(seq, std::memory_order_release);
+        }
         static int s_n = 0;
         if (s_n < 8)
         {
@@ -2163,6 +2180,20 @@ namespace
                       << std::dec << std::endl;
         }
 
+        if (const char *rdE = std::getenv("PS2X_RD"); rdE && rdE[0] == '1' && !(std::getenv("PS2X_SMOOTH") && std::getenv("PS2X_SMOOTH")[0] == '1'))
+        {   // PS2X_RD: the renderer needs the main camera per game frame (look-at hook only, no present pan)
+            g_origLookAt = runtime.lookupFunction(kLookAt);
+            const bool okL = g_origLookAt && runtime.replaceFunction(kLookAt, &blackkatLookAt);
+            // the projection (fx/fy) comes from 0x1530D8; without widescreen bind it too (x-scale 1: unchanged)
+            bool okP = g_origPerspective != nullptr;
+            if (!okP)
+            {
+                g_origPerspective = runtime.lookupFunction(kPerspective);
+                okP = g_origPerspective && runtime.replaceFunction(kPerspective, &blackkatPerspective);
+            }
+            std::cerr << "[rd] camera look-at@0x152E60 " << (okL ? "bound" : "FAILED") << ", perspective@0x1530D8 "
+                      << (okP ? "bound" : "FAILED") << std::endl;
+        }
         if (const char *sm = std::getenv("PS2X_SMOOTH"); sm && sm[0] == '1')
         {
             g_ps2xSmoothOn = 1;

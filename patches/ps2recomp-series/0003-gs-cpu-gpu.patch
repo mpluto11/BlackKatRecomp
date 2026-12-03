@@ -712,10 +712,10 @@ index 0000000000000000000000000000000000000000..4b4349b20667c701c9e54d6ec909a9a6
 +    }
 +}
 diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c9dc417b1 100644
+index 9281d5f51b809c4f755837ccf45e47604d539bf7..ee3c233465cc1931223be9d3de3559dd9f82ac77 100644
 --- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-@@ -1,8 +1,31 @@
+@@ -1,8 +1,33 @@
 +#include <cstdlib>
 +#include "runtime/ps2_savestate.h"
  #include "runtime/gs/gs_frontend.h"
@@ -744,10 +744,12 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
  #include "runtime/ps2_memory.h"
  #include <atomic>
 +extern std::atomic<uint64_t> g_ps2xVsyncTick;
++extern std::atomic<uint64_t> g_ps2xRdStamp; // PS2X_RD camera stamp (gs_vk_backend.cpp)
++extern std::atomic<bool> g_ps2xRdStampOn;
  #include <algorithm>
  #include <cmath>
  #include <cstdio>
-@@ -111,6 +134,868 @@ GS::GS()
+@@ -111,6 +136,871 @@ GS::GS()
      reset();
  }
  
@@ -1317,6 +1319,9 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
 +                nb.vertsPerPrim = n;
 +                nb.path = path;
 +                nb.tag = tag;
++                if (g_ps2xRdStampOn.load(std::memory_order_relaxed))
++                    if (const uint64_t cs = g_ps2xRdStamp.load(std::memory_order_relaxed))
++                        nb.tag = (tag & 0x8007FFFFu) | (1u << 30) | (static_cast<uint32_t>(cs & 0x7FFu) << 19); // PS2X_RD: bit 30 + camera seq
 +                nb.clutGen = m_clutGen;
 +                nb.bbox[0] = nb.bbox[1] = INT32_MAX;
 +                nb.bbox[2] = nb.bbox[3] = INT32_MIN;
@@ -1616,7 +1621,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
  void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
  {
      m_localMemoryStorage = vram;
-@@ -118,8 +1003,132 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
+@@ -118,8 +1008,132 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
      m_privRegs = privRegs;
      if (!m_backend)
          m_backend = std::make_unique<GSCpuBackend>();
@@ -1749,7 +1754,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
  }
  
  void GS::reset()
-@@ -206,6 +1215,8 @@ void GS::snapshotVRAM()
+@@ -206,6 +1220,8 @@ void GS::snapshotVRAM()
      std::vector<uint8_t> snapshot;
      m_backend->Sync(GSSyncReason::DebugReadback);
      m_backend->SnapshotVram(snapshot);
@@ -1758,7 +1763,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
      std::lock_guard<std::mutex> lock(m_snapshotMutex);
      m_displaySnapshot.swap(snapshot);
  }
-@@ -524,6 +1535,100 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
+@@ -524,6 +1540,100 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
      return request;
  }
  
@@ -1859,7 +1864,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
  void GS::latchHostPresentationFrame()
  {
      GSPresentationRequest request{};
-@@ -548,9 +1653,17 @@ void GS::latchHostPresentationFrame()
+@@ -548,9 +1658,17 @@ void GS::latchHostPresentationFrame()
              m_backend->Flush();
              m_backend->Sync(GSSyncReason::Presentation);
              frame = m_backend->Present(request);
@@ -1877,7 +1882,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
      const bool hasFrame = static_cast<bool>(frame);
      const uint32_t displayFbp = frame.displayFbp;
      const uint32_t sourceFbp = frame.sourceFbp;
-@@ -559,7 +1672,15 @@ void GS::latchHostPresentationFrame()
+@@ -559,7 +1677,15 @@ void GS::latchHostPresentationFrame()
      const bool usedPreferred = frame.usedPreferred;
      {
          std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
@@ -1894,7 +1899,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
          m_hostPresentationWidth = width;
          m_hostPresentationHeight = height;
          m_hostPresentationDisplayFbp = displayFbp;
-@@ -570,9 +1691,103 @@ void GS::latchHostPresentationFrame()
+@@ -570,9 +1696,103 @@ void GS::latchHostPresentationFrame()
  
      if (hasFrame)
      {
@@ -1998,7 +2003,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
  }
  
  bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
-@@ -610,7 +1825,8 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+@@ -610,7 +1830,8 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
      outPixels.resize(packedRowBytes * static_cast<size_t>(outHeight));
      if (outWidth != 0u && outHeight != 0u)
      {
@@ -2008,7 +2013,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
          for (uint32_t y = 0; y < outHeight; ++y)
          {
              const size_t srcOffset = static_cast<size_t>(y) * sourceRowBytes;
-@@ -640,6 +1856,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+@@ -640,6 +1861,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
  
  void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -2016,7 +2021,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      if (!data || sizeBytes < 16 || !m_backend)
          return;
-@@ -930,7 +2147,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -930,7 +2152,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
          GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
          vtx.x = static_cast<float>(x) / 16.0f;
          vtx.y = static_cast<float>(y) / 16.0f;
@@ -2025,7 +2030,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
          vtx.r = m_curR;
          vtx.g = m_curG;
          vtx.b = m_curB;
-@@ -967,7 +2184,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -967,7 +2189,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
          GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
          vtx.x = static_cast<float>(x) / 16.0f;
          vtx.y = static_cast<float>(y) / 16.0f;
@@ -2034,7 +2039,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
          vtx.r = m_curR;
          vtx.g = m_curG;
          vtx.b = m_curB;
-@@ -1001,7 +2218,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -1001,7 +2223,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
          GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
          vtx.x = static_cast<float>(lo & 0xFFFF) / 16.0f;
          vtx.y = static_cast<float>((lo >> 32) & 0xFFFF) / 16.0f;
@@ -2043,7 +2048,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
          vtx.r = m_curR;
          vtx.g = m_curG;
          vtx.b = m_curB;
-@@ -1032,7 +2249,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -1032,7 +2254,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
          GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
          vtx.x = static_cast<float>(lo & 0xFFFF) / 16.0f;
          vtx.y = static_cast<float>((lo >> 32) & 0xFFFF) / 16.0f;
@@ -2052,7 +2057,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
          vtx.r = m_curR;
          vtx.g = m_curG;
          vtx.b = m_curB;
-@@ -1062,6 +2279,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -1062,6 +2284,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
  
  void GS::writeRegister(uint8_t regAddr, uint64_t value)
  {
@@ -2060,7 +2065,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      writeRegisterUnlocked(regAddr, value);
  }
-@@ -1240,6 +2458,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1240,6 +2463,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
          t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
          t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
          t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
@@ -2069,7 +2074,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
          m_backend->LoadClut(t, m_texclut);
          break;
      }
-@@ -1271,6 +2491,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1271,6 +2496,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
          t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
          t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
          t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
@@ -2078,7 +2083,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
          m_backend->LoadClut(t, m_texclut);
          break;
      }
-@@ -1384,6 +2606,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1384,6 +2611,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
      case GS_REG_TRXDIR:
      {
          m_trxdir = static_cast<uint32_t>(value & 0x3);
@@ -2087,7 +2092,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
  
          if (m_backend)
          {
-@@ -1392,6 +2616,19 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1392,6 +2621,19 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
              command.trxpos = m_trxpos;
              command.trxreg = m_trxreg;
              command.direction = m_trxdir;
@@ -2107,7 +2112,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
              m_backend->BeginTransfer(command);
          }
          recordTransferDebugEventUnlocked();
-@@ -1413,6 +2650,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1413,6 +2655,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
          m_fogB = static_cast<uint8_t>((value >> 16) & 0xFFu);
          break;
      case GS_REG_TEXFLUSH:
@@ -2116,7 +2121,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
          if (m_backend)
              m_backend->TextureFlush();
          break;
-@@ -1477,6 +2716,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1477,6 +2721,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
      }
      case GS_REG_FINISH:
      {
@@ -2125,7 +2130,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
          if (m_backend)
          {
              m_backend->Flush();
-@@ -1525,10 +2766,73 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1525,10 +2771,73 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
      recordRegisterDebugEventUnlocked(regAddr, value);
  }
  
@@ -2199,7 +2204,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
  
      PS2_IF_AGRESSIVE_LOGS({
          const uint32_t debugIndex = s_debugGsVertexKickCount.fetch_add(1, std::memory_order_relaxed);
-@@ -1576,10 +2880,207 @@ void GS::vertexKick(bool drawing)
+@@ -1576,10 +2885,207 @@ void GS::vertexKick(bool drawing)
      if (drawing && m_backend)
      {
          GSPrimitiveBatch batch = buildDrawBatch(needed);
@@ -2407,7 +2412,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
  
      switch (m_prim.type)
      {
-@@ -1608,9 +3109,26 @@ void GS::vertexKick(bool drawing)
+@@ -1608,9 +3114,26 @@ void GS::vertexKick(bool drawing)
      }
  }
  
@@ -2434,7 +2439,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
          m_backend->UploadImage(data, sizeBytes);
  }
  
-@@ -1629,6 +3147,7 @@ bool GS::clearActiveFramebuffer(uint32_t rgba)
+@@ -1629,6 +3152,7 @@ bool GS::clearActiveFramebuffer(uint32_t rgba)
  
  uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
  {
@@ -2442,7 +2447,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
  }
-@@ -1698,7 +3217,13 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
+@@ -1698,7 +3222,13 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
      const uint64_t tex1 = batch.state.context.tex1;
      const uint8_t mmag = static_cast<uint8_t>((tex1 >> 5u) & 0x1u);
      const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
@@ -2457,7 +2462,7 @@ index 9281d5f51b809c4f755837ccf45e47604d539bf7..5a1c263268a76a28f1c70e2a0c0fd72c
      return batch;
  }
  
-@@ -1734,3 +3259,6 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
+@@ -1734,3 +3264,6 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
          m_hasPreferredDisplaySource = true;
      }
  }

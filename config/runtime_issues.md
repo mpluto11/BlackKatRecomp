@@ -1642,6 +1642,111 @@ How to use F8/F9, `PS2X_SAVESTATE_PATH`, and the default `~/.local/share/blackka
 - **VU1 JIT.** Further native-JIT helper / hot-path work in `ps2_vu1_native.inl` and `ps2_vu1_core.cpp` (0004). `PS2X_VU1_BC_CHECK` on dump_851: 160000 runs, 0 mismatches.
 - **Vulkan GS.** FBA is a second pass with colorWriteMask A only (the RGB blend still uses the un-FBA As). Depth is `z/2^32` for every zpsm. ATE is honoured. `wideLines` is enabled when the device supports it so 1 px lines draw at the GS width (`[gs:vk] wideLines on` in the log).
 - **Camera smoothing (off by default).** `PS2X_SMOOTH=1` with `BLACKKAT_120FPS=1` pans the last raster between look-at samples (exponential follow, snap on cuts and menus/FMVs). It does not change game timing. `PS2X_SMOOTH_TAU` (default 1/90 s), `PS2X_SMOOTH_SNAP_DEG` (default 10).
+- **120 fps frame interpolation (opt-in, off by default).** `PS2X_INTERP=1 BLACKKAT_120FPS=1`. Game logic stays at 30 fps (2 vsyncs/frame). Every new game frame is block-matched against the previous one on the GPU, then each 120 Hz present shows the motion-compensated in-between image at t = (now - arrival) / frame interval. Display lags one game frame (~33 ms).
+  - How it works (ps2_runtime.cpp; GLSL through raylib, no header changes): 1/4-res luma, one vector per 16 px with a 32 px window and +-96 px search, a zero-motion bias and a 3x3 vector median. Each pixel also tries small local motions (|d| <= 3 px) and keeps them where they explain the pixel and show more detail, so thin masts and ropes over sky stay intact. Mismatched pixels (occlusion, cuts) fall back to the nearer real frame.
+  - Pacing: presents run on a fixed grid, so the latch/upload cost of a vsync tick no longer shifts them. Result: 100 % of intervals in 7-9.5 ms, against a 5/11 ms alternation for raylib's cap with `PS2X_SMOOTH`. `PS2X_PRESENT_PACE=1` gives the same grid pacing without interpolation (for example with the `PS2X_SMOOTH` pan).
+  - Knobs: `PS2X_INTERP_RADIUS` (down-texels, default 24), `PS2X_INTERP_LAMBDA`, `PS2X_INTERP_ZTHR`, `PS2X_INTERP_ZKEEP` (default 0.06), `PS2X_INTERP_UNSURE=lo:hi` (px; 0 = off), `PS2X_INTERP_PACE=0`, `PS2X_INTERP_LOG=0`. `PS2X_INTERP_DUMP=<sec>[:dir]` writes prev/curr/motion PNGs plus t = 0.25/0.5/0.75. `PS2X_PRESENT_STATS=1` logs present intervals for the non-interpolated paths.
+  - Known artifacts: during fast camera turns, small specks near thin rigging and some shimmer on palm fronds over moving sky. Frame edges show stretched edge pixels for incoming content. The HUD is static, so it is not affected.
+  - The ps2EntryRunner link failure (undefined `g_ps2xSmooth*`) is fixed by weak defaults in ps2_runtime.cpp; the game override's definitions win.
+- **120 fps by re-rendering, camera and objects (opt-in, off by default).** `PS2X_RD=1 BLACKKAT_120FPS=1` (Vulkan GS). Unlike `PS2X_INTERP`, the in-between frames are drawn again, not warped, so they stay sharp. Game logic stays at 30 fps. Display lags about one game frame.
+  - How it works (gs_vk_render.inl, shader gs_vk_draw_rd.vert, no public header changes): every render pass into the main 3D target (auto-detected; 46/10 CT32 on the island) is recorded as draw ops. Right after the real pass, the ops are replayed into 3 shadow targets at t = 0.25/0.5/0.75 between the previous and this frame's camera.
+    - Re-projected: lines and triangles with perspective STQ, depth-tested ones, and depth-tested sprites (particles).
+    - Drawn where the game put them: the HUD, 2D work, and everything after the overlay depth clear (3D HUD icons).
+    - VRAM, CLUT and the RTT copy are exactly what the real draws saw. A pass that samples the main target gets its own shadow.
+    - At the display blit, the real image and the shadows are copied to a 5-buffer host ring. The presenter shows t0, t1, t2, then the real frame on 4 consecutive presents, uploading straight from the mapped memory.
+  - Objects and animation: each re-projected triangle batch is matched with the previous frame's batch by pipeline, texture (TBP/CBP), vertex count, order of occurrence and a nearby bounding box. Its vertices are kept in a device-local history buffer (a GPU copy from the vertex ring, 24 MB per frame, double-buffered). A matched batch is drawn with the previous vertex as a second vertex stream: the shader moves it into this frame's view, interpolates by t in view space, then applies the camera delta. Unmatched batches (and vertices that would move more than 48 px) are camera-only. A batch is also treated as unmatched when its GS vertex count changed (LOD or destroyed-state swap) or when any of its vertices moved more than `PS2X_RD_MAXMOVE` GS px (default 24) or strays from the batch's mean motion by more than `PS2X_RD_MAXDEV` GS px (default 12; every vertex is checked on the CPU, not only 16 samples). This stops reordered strips and swapped parts from stretching into spikes. The character's run cycle now animates in the in-betweens (checked on dump_851 sets). On dump_851, 65 % of these batches match while walking and 99 % while standing.
+  - Camera association (stamps): the look-at hook stores every committed camera by sequence number (`g_ps2xRdCams`). Each GIF/VIF1 kick is stamped with the sequence current at kick time (EE thread, `g_ps2xRdStamp`, carried per draw batch in tag bits 19..30 when RD is on). The frame's camera is the newest stamp among its 3D batches. Measured: stamps advance by exactly 1 per game frame. When a frame repeats the previous stamp while the camera moves, the game entered the look-at past the hook; its geometry sits halfway to the next commit, so the midpoint is used. This replaced the racy "latest camera at frame open" sample (`PS2X_RD_STAMP=0` restores it with `PS2X_RD_CAMLAG`), which caused uneven steps and repeated images.
+  - Pacing: measured on the presented images (`PS2X_RD_PDUMP`, phase correlation of the sky strip, dump_851 walking): the camera moves an even ~2.0 px per present at 120 Hz (was 3 changes plus 1 near-duplicate per 4 presents). The remaining irregularity is the game itself: when a game frame is late, the real frame is shown once more (about 1 present in 10 at 28 fps). After a 2-vsync game frame, the next set moves twice as far per step.
+  - Cost (scale 3, RX 9070, camera moving, `PS2X_RD_N=3`, objects on): flip 28.5 on dump_851, 27.8 on dump_4690, 28.3 on dump_1061, 29.9 on the boat (11432). GPU busy 77 % (RD off: 47 %). `PS2X_RD_OBJ=0` (camera only) gives 29.0 on dump_851; `PS2X_RD_N=2` gives 29.0; `PS2X_RD_N=1` and `PS2X_RD_NOREPLAY=1` give 30.0. Recording the replays costs ~1.2 ms of GS-thread CPU per frame (`replay cpu` in the stats line); the per-frame fence wait grows from ~1.0 to ~4.6 ms (`PS2X_VK_PROF=1`), so the loss is the GPU time of the 3 replays on the serialized frame (`begin()` waits for both slots). Redundant blend/scissor/push-constant commands are skipped in the replay. Submitting the frame before and after the replays (a kick) crashed on dump_4690 and was dropped.
+  - Default behaviour: without `PS2X_RD=1` nothing changes. The stamps are off, the pipelines keep one vertex stream, and the shots match the previous binary (12 s pixel-identical; the 8 s shot differs only by timing noise that the previous binary also shows under desktop load).
+  - Known artifacts:
+    - Batches whose vertex count changes between frames (VU1 clipping at the screen edge, LOD changes) stay camera-only for that frame.
+    - Particles (sprites) are camera-only.
+    - A thin strip at the screen edge during turns where the game culled objects outside the frustum.
+    - Fixed: wide translucent wedges at the left/right screen edge at sea during turns. The q = 1 (affine) water/reflection layer took its depth from z with a fixed scale (K = 33260, right on the island), but at sea the projection's scale is ~80000, so that layer re-projected ~2.4x too far and slid out from under the perspective water layer. K is now measured every frame as the median z/q of the frame's perspective batches (logged as `K=` in the `[rd]` stats line; island ~33270, boat ~83000). A thin sliver can remain at the very edge. `PS2X_RD_K` still forces a fixed value.
+    - The water reflection RTT and the ripple warp use the real camera.
+  - Knobs:
+    - `PS2X_RD_N` (1..3), `PS2X_RD_TS=a,b,c`.
+    - `PS2X_RD_OBJ=0` (camera only).
+    - `PS2X_RD_STAMP=0` (old camera sampling), with `PS2X_RD_CAMLAG`; `PS2X_RD_CAMOFS` (stamp offset).
+    - `PS2X_RD_FX`/`PS2X_RD_FY`/`PS2X_RD_K`, `PS2X_RD_SIGN=sx,sy`, `PS2X_RD_LOG=0`.
+  - Debug:
+    - `PS2X_RD_DUMP=<sec>:<count>[:dir]` writes the next moving sets as PPM (t0, t1, t2, real).
+    - `PS2X_RD_PDUMP=<sec>:<count>:<dir>` writes every presented image as a 1/4-size gray PGM.
+    - `PS2X_RD_PLOG=<sec>:<count>` logs which set and image each present showed.
+    - `PS2X_RD_STLOG=1` logs each frame's camera stamps.
+    - `PS2X_RD_OPLOG=<frame>` lists a frame's main-pass batches. `PS2X_RD_NOREPLAY=1` splits out the cost.
+    - `PS2X_RD_HOLEDBG=1` clears each shadow target to magenta before its replay (uncovered pixels show magenta).
 - **Dock hitch (dump_851).** The flip wait at 0x15B468 was spinning 0x188F60 through generated `FUN_002AD910` (~117k soft 64-bit /100s per frame), burning the slack and dropping the dock to ~28.4 flip/s with 3-vsync presents. The 0x188F60 override is a C++ `/100` (default on) so `eeCheckpointDue` can pace-wait. `PS2X_VSYNC_YIELD=0` restores the original; `=check` compared 256 calls (0 mismatches); `=charge` is opt-in and bunches frames. After the fix, dump_851 holds 30.00 (all 2-vsync). dump_4690 and dump_1061 stay at ~30. Audio `step=1.0000`.
 - **PGO (opt-in, not in the live binary).** `BLACKKAT_PGO=generate|use` instruments only the runtime, IOP, launcher, and hand-written sources. See [docs/pgo.md](../docs/pgo.md) and `tools/pgo.sh`. A runtime-only train was stable (0 BC mismatches) but not a clear flip-rate win at the 30 fps cap, so the PGO `use` binary was not installed.
 - **Patches.** `patches/ps2recomp-series/` 0002–0006 refreshed from the tested tree; 0001 and 0007 unchanged. Pin still e563698. Override and PGO CMake live in this repository, not the series.
+
+#### RD update, night of 2026-12-03 (installed build ec35499c, checkpoint /tmp/bk/rd2/checkpoint4)
+- **Overlap**: with RD on, begin() waits only for its own slot (`waitSlot(m_slot)`) instead of both. This was the biggest perf lever. `PS2X_VK_OVERLAP=0/1` forces it off/on; RD off keeps the old wait.
+- **Character offset / detached parts** (the jump-height offset, in-betweens closer to the previous frame, the floating dagger/hand):
+  - Cause: q = 1 (affine) character meshes have their own z scale (they need K ~70000; the scene median is ~33270).
+  - Parts that failed matching were drawn camera-only with the wrong depth. That gave a ~9 GS px parallax error at t0, and a matched held item drifted away from the snapped arm.
+  - Fixes:
+    - Mode 3: matched objects blend straight in screen space from the previous vertex (`PS2X_RD_SCREEN=0` = old view-space path).
+    - Mode 4 "follow": a small rejected part moves rigidly with the matched part it overlaps most (`PS2X_RD_FOLLOW=0` off).
+    - Nearest-candidate matching among batches with the same key.
+    - Per-vertex coherence check replaces MAXDEV: `PS2X_RD_COH=k,c` (default 0.8,4). `PS2X_RD_MAXMOVE` now defaults to 64. Shader cap is 96.
+- **Pairing** (3d): a q = 1 layer drawn over a perspective layer of the same mesh takes that layer's 1/q (`PS2X_RD_PAIR=0` off). It did not fix the 11432 left-edge sliver.
+- **Profiling**: `PS2X_RD_GPUPROF=1` adds "gpu frame / replay ms" to the [rd] line. `PS2X_RD_DBG=1` logs each match rejection reason (r1 bbox, r2 nverts, r3/r4 move, r5 coherence, r6 no key, r7 no candidate).
+- **Results (RD on, 3 in-betweens; f02aa728 -> ec35499c)**:
+  - fps: 851 29.7 -> 30.0; 4690 26.2 -> 28.6; 1061 28.6 -> 29.6; 11432 30.0 -> 30.0.
+  - 851 present pacing: 8 stalls / 6 uneven -> 0 / 0 (480 presents).
+  - Hill flicker burst: clean in 3 of 3 runs.
+  - RD off: 30.0, no [rd] lines.
+- **Remaining 4690 cost**: matched-object draws in the replay cost ~3 ms GPU and ~1.5 fps (`PS2X_RD_OBJ=0` gives 30.0). The cost is not the shader path, the prev-buffer fetch or vertex-buffer rebinding.
+  - Batching the history copies and barriers gave no gain (sources in /tmp/bk/rd3/post4dbg, not installed).
+  - The main pass is split into ~100 passes a frame, so there are ~100 replays a frame.
+- Build note: /tmp/bk/rd2/bld.sh restores the live binary from the path in /tmp/bk/rd2/LIVE (now checkpoint4).
+
+### RD update 2, night of 2026-12-03 (installed d894ada0 = ec35499c + jump-cut rule)
+- **Camera cuts (PS2X_RD_CUTJUMP, default on, =0 off):** a velocity discontinuity is now a cut. Rule: angle > 8 deg and > 4x the smaller of the last two steps + 3, or move > 3 units and > 6x + 2. Measured: real cuts in 851/2863/8326/11432 are 17-20 deg / 5-25 units from a near-still camera, often over two stamps, and they slipped just under the old dot < 0.94 (~20 deg) limit. Normal motion is < 2 deg and < 1 unit per frame. Debug: PS2X_RD_CAMDBG=1 prints per-frame de/dot and each jump cut. No fps change.
+- **Replay cost on dump_4690 (~28 vs 30):** it comes from the replay draws themselves. PS2X_RD_RECTZERO (debug, empty rect, nothing replayed) gives 30.0. The GS stage waits ~2.7 ms per frame in begin() for frame N-1's fence. Multiview or layered single-pass won't help, because pass count isn't the cost (empty passes cost 0.08 ms); the cost is raster/fragment of the large static layers the movers overlap. Tried with no gain:
+  - rect-limited replay (PS2X_RD_RECT, area ~33%, plus misses);
+  - lazy publish of the readback;
+  - kick 4/8/16 with up to 128 kicks (+0.3 at best);
+  - adaptive kicks (worse);
+  - kick 64 (25 fps).
+  Shadow scale 2 (29.8) or N=1/2 in-betweens are the only cheap levers.
+- The rect mode lives in /tmp/bk/rd3/tree_r2f (not installed): ~0.2 fps slower on 1061 and drops in-betweens on misses.
+- dump_4690 hill: an intermittent single presented frame with a ~17 deg rotated view appears with RD on (seen in 2 of 2 runs on ec35499c and 1 of 7 on d894ada0; never with RD off in 3 runs). The camera stamps are fully still there, so it is not the camera path. Suspect a stale prev-position history or snapshot slot. Open.
+- dump_3561 explosion: the spike metric is similar with RD on and RD off (the fire flicker is native). No RD-specific flashing was reproduced.
+
+### RD update 3, night of 2026-12-03 (installed d5608636 = checkpoint7)
+- **Rotated single frame on the dump_4690 hill:** the game itself sometimes renders one frame with a view about 17 deg off. The camera stamp stays still, and it also happens with PS2X_RD_OBJ=0 at 30 fps, so it is native. Could be a recompiler bug worth chasing separately. RD used to interpolate into it and back out (a whip over ~10 presents).
+  - Fix, a hidden cut (PS2X_RD_HIDDENCUT=0 turns it off): when the camera is still and more than 25% of matched or rejected objects moved more than 2 px, show only the real image. Normal still frames are at 0-10%; the glitch frames at 47-49%.
+  - Detector: PS2X_RD_SPIKE=1 logs real/in-between spikes from 32x18 luma signatures at publish time. PS2X_RD_SPIKEDUMP=dir writes 480x336 grey strips. PS2X_RD_FMLOG=1 logs the per-frame object stats.
+  - Result: 85 of 86 glitch frames cut across 34 runs, 0 in-between spikes. No false triggers on 851, 1061, 11432, 3561, 2863 or 8326 (1061 has the same native glitch).
+- **The 2.7 ms GPU wait per frame with RD:** it was the synchronous GS->host read of the 64x64 NPC impostor at 0x2bc0, every other frame. It waited for the previous frame's in-between replays (2.4 ms vs 0.43 ms with RD off).
+  - Fix PS2X_RD_L2HASYNC (RD default, =0 off): serve the last completed result for the same rect and the same draw identity (texture/CLUT/prim count/tag of what was drawn into that target since the last read). The real read completes with its slot. The first read of each key stays synchronous.
+  - Staleness, measured with PS2X_RD_L2HCMP=1: 851 has 10-11 NPC keys; 75% of reads differ by ~17% of pixels (pose 1-2 frames old). On 4690, 4 of 600 differ.
+  - fps: 4690 27.8 -> 30.0, 1061 29.3 -> 30.0. RD off is unchanged (still synchronous).
+  - Wait attribution under PS2X_VK_PROF shows waits split by call site plus a submitWait caller histogram ([gs:vk:sw]).
+- **A third frame in flight isn't needed:** the wait was the sync read, not pipeline depth. PS2X_VK_LAZYPRES (debug, no gain) is left env-gated.
+- **Sea left-edge sliver:** the shadows were seeded from the main target at the frame's first pass, which held an earlier render (the sea reflection). Turning in-betweens uncover the clipped screen edge and showed it as a striped wedge.
+  - Fix PS2X_RD_BASEPREV (default, =0 off): seed the shadows from the last real image, copied at each snapshot. The edge now shows the previous frame, with a faint seam.
+  - PS2X_RD_EDGEFILL=1 (off by default): a far-point band fill; it measures ~0 because the wedge comes from near-geometry parallax.
+- **Cliff not moving with the camera, and lower-right planes:** not reproduced. The frozen-block scan (in-between equal to the real image where prev and cur differ) on turning 851/4690/2863/11432 only finds HUD and scattered blocks. These need a save at those moments.
+
+## Rotated (~17 deg) native frame on Ape Island hill — RD update 4 (2026-12-03)
+- Not RD: seen with RD off in the normal present path (PS2X_VK_SPIKE detector, threshold PS2X_VK_SPIKE_THR default 0.07).
+- Gone with PS2X_VU1_ASYNC=0, PS2X_VU1_THREAD_SYNC=1 or PS2X_VU1_THREAD_MAXJOBS<=8; not affected by VSYNC_YIELD, ASYNC_LAG/CHARGE/TICK, GIF_INLINE.
+- PS2X_VU1_KICKLOG=1: with 32 jobs in flight the EE ran over a frame ahead of the VU1 worker; frame starts went 3/1 vsyncs apart
+  and some frames took 4-5 vsyncs. Every glitch matched one 4-5 vsync frame (9/9).
+- Fix: PS2X_VU1_THREAD_MAXJOBS default 32 -> 8 (=32 restores). 4690: ~4.7 glitches/run -> 1 in 14 runs; fps unchanged on 11 saves; RD unchanged.
+- Open: why a long frame is drawn from a wrong view. Debug: PS2X_VU1_MTXLOG, PS2X_VU1_KICKLOG, PS2X_IRQLOG (vblank handler 0x2be040, 8 callbacks at 0x68f8a0).
+
+### RD update 5 (2026-12-03 evening): real cause of the "rotated" frame
+- It is not a rotation: the frame is drawn with the 4:3 projection (packet row m00 = 0.1353 instead of the hor+ 0.1015),
+  so the 3D view is stretched 4/3 horizontally (HUD unaffected). Camera rows in the kicked VIF1 data are identical.
+- BLACKKAT_WS_LOG showed the 0x1530D8 widescreen hook sometimes reading an already-scaled m00 (0.1015 -> 0.0761): the
+  original call returned early. dispatchGuestBranch/backedge checkpoints return when checkpointDue() fires (VU1-async
+  blocked time is charged as EE cycles there, so a vblank comes due); the host override then post-processes stale data
+  and the scheduler later finishes the original, which writes the unscaled m00. 3/3 double-scales == 3/3 long frames.
+- Fix (runtime, override untouched): PS2Runtime::replaceFunction wraps overrides in a trampoline; checkpoints inside a
+  top-level override call are deferred for the first PS2X_OVR_ATOMIC=<n> checks (default 64, 0 = old behaviour).
+  Runtime stub bindings (game_overrides.cpp) are not wrapped. With PS2X_VU1_THREAD_MAXJOBS=32: 0 glitches.
