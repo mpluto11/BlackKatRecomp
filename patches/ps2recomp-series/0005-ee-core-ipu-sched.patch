@@ -1,8 +1,9 @@
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d24491da1dfd 100644
+index c5e31c48d887460d816564641f48e20e0af2f32d..67d2116ee63fad2acd7fcd027720cd199b499cf3 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-@@ -1,6 +1,8 @@
+@@ -1,6 +1,9 @@
++#include <map>
  #include "runtime/ee_scheduler.h"
  
  #include "ps2_log.h"
@@ -11,7 +12,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
  #include "ps2_runtime_macros.h"
  
  #include <algorithm>
-@@ -8,6 +10,114 @@
+@@ -8,6 +11,114 @@
  #include <cstring>
  #include <limits>
  #include <stdexcept>
@@ -126,7 +127,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
  
  namespace
  {
-@@ -354,8 +464,100 @@ void EeScheduler::postEvent(EeEvent event)
+@@ -354,10 +465,111 @@ void EeScheduler::postEvent(EeEvent event)
      m_eventCv.notify_one();
  }
  
@@ -152,6 +153,8 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
 +    }
 +}
 +
++extern thread_local int t_ps2xOvrDepth;
++extern thread_local uint32_t t_ps2xOvrBudget;
  bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
  {
 +    // vk22 (PS2X_VU1_ASYNC): host time the EE spent blocked on the VU1 worker, owed as EE cycles so guest
@@ -226,8 +229,17 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
 +        g_ps2xEeProfCkOther.store(g_ps2xEeProfCkOther.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
      accountCycles(cycles);
  
++    // PS2X_OVR_ATOMIC: inside a host override (see PS2Runtime::replaceFunction), defer the checkpoint.
++    if (t_ps2xOvrDepth > 0 && t_ps2xOvrBudget > 0u)
++    {
++        --t_ps2xOvrBudget;
++        return false;
++    }
++
      if (m_checkpointPending.load(std::memory_order_acquire) ||
-@@ -388,12 +590,58 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+         m_stopRequested.load(std::memory_order_acquire))
+     {
+@@ -388,12 +600,58 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
      return false;
  }
  
@@ -288,7 +300,33 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
      if (m_pendingEeTimerInterrupts != 0u)
      {
          m_checkpointPending.store(true, std::memory_order_release);
-@@ -1743,6 +1991,21 @@ void EeScheduler::applyPendingPreemption()
+@@ -1273,6 +1531,25 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+     }
+     std::sort(matching.begin(), matching.end(), [](const EeIrqHandler &left, const EeIrqHandler &right)
+               { return left.order < right.order; });
++    {   // PS2X_IRQLOG=1 (debug): which guest handlers run per cause (summary every 600 dispatches)
++        static const bool s_log = [] { const char *e = std::getenv("PS2X_IRQLOG"); return e && e[0] == '1'; }();
++        if (s_log)
++        {
++            static std::map<uint64_t, uint32_t> s_n;
++            static uint32_t s_tot = 0;
++            for (const EeIrqHandler &h : matching)
++                ++s_n[(uint64_t(dmac) << 63) | (uint64_t(cause) << 32) | h.handler];
++            if (matching.empty())
++                ++s_n[(uint64_t(dmac) << 63) | (uint64_t(cause) << 32)];
++            if (++s_tot % 600u == 0u)
++            {
++                std::string l;
++                char b[48];
++                for (const auto &[k, n] : s_n) { std::snprintf(b, sizeof(b), " %s%u:%x=%u", (k >> 63) ? "D" : "I", unsigned((k >> 32) & 0x7fffffffu), unsigned(k), n); l += b; }
++                std::fprintf(stderr, "[irq]%s\n", l.c_str());
++            }
++        }
++    }
+     for (const EeIrqHandler &handler : matching)
+     {
+         GuestInvocation invocation{};
+@@ -1743,6 +2020,21 @@ void EeScheduler::applyPendingPreemption()
  void EeScheduler::processPendingEvents()
  {
      assertExecutor();
@@ -310,7 +348,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
      processDueDeadlines();
      const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
      m_pendingEeTimerInterrupts = 0u;
-@@ -1777,6 +2040,7 @@ void EeScheduler::processDueDeadlines()
+@@ -1777,6 +2069,7 @@ void EeScheduler::processDueDeadlines()
  {
      for (;;)
      {
@@ -318,7 +356,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
          std::vector<ScheduledEvent> due;
          std::chrono::steady_clock::time_point pacingDeadline{};
          {
-@@ -1800,9 +2064,13 @@ void EeScheduler::processDueDeadlines()
+@@ -1800,9 +2093,13 @@ void EeScheduler::processDueDeadlines()
  
              if (now < pacingDeadline)
              {
@@ -332,7 +370,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
                  if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                  {
                      updateNextDeadline();
-@@ -1821,6 +2089,7 @@ void EeScheduler::processDueDeadlines()
+@@ -1821,6 +2118,7 @@ void EeScheduler::processDueDeadlines()
              m_deadlines.erase(m_deadlines.begin(), firstFuture);
              updateNextDeadline();
          }
@@ -340,7 +378,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
  
          std::sort(due.begin(), due.end(), [](const ScheduledEvent &left, const ScheduledEvent &right)
                    {
-@@ -1850,8 +2119,24 @@ void EeScheduler::processDueDeadlines()
+@@ -1850,8 +2148,24 @@ void EeScheduler::processDueDeadlines()
                  scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                                scheduled.hostDeadline + kVBlankDuration,
                                EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
@@ -366,7 +404,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
                                EeEvent{EeEventType::VBlankStart, 0, 0});
              }
              processEvent(scheduled.event);
-@@ -1878,6 +2163,7 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1878,6 +2192,7 @@ void EeScheduler::processEvent(const EeEvent &event)
              m_runtime.memory().gs().csr.fetch_and(~0x2000ull, std::memory_order_acq_rel);
          }
          writeGuestU32(m_vsyncFlagAddress, 1u);
@@ -374,7 +412,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
          if (m_vsyncTickAddress != 0u)
          {
              const uint32_t physical = m_vsyncTickAddress & 0x1FFFFFFFu;
-@@ -1889,6 +2175,8 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1889,6 +2204,8 @@ void EeScheduler::processEvent(const EeEvent &event)
          m_vsyncFlagAddress = 0u;
          m_vsyncTickAddress = 0u;
          completeVSync(m_vsyncTick);
@@ -383,7 +421,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
          if (m_gsVSyncCallback != 0u && m_runtime.hasFunction(m_gsVSyncCallback))
          {
              GuestInvocation invocation{};
-@@ -1909,6 +2197,13 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1909,6 +2226,13 @@ void EeScheduler::processEvent(const EeEvent &event)
          dispatchIrq(false, 3u);
          break;
      case EeEventType::Dmac:
@@ -397,7 +435,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
          break;
      case EeEventType::Alarm:
      {
-@@ -1996,6 +2291,13 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
+@@ -1996,6 +2320,13 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
  
  void EeScheduler::waitForEvent()
  {
@@ -411,7 +449,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
      std::unique_lock lock(m_eventMutex);
      if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
      {
-@@ -2005,8 +2307,12 @@ void EeScheduler::waitForEvent()
+@@ -2005,8 +2336,12 @@ void EeScheduler::waitForEvent()
      const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
      if (m_deadlines.empty() && !hasTimerDeadline)
      {
@@ -424,7 +462,7 @@ index c5e31c48d887460d816564641f48e20e0af2f32d..a6a085785eae05dae3b2de7a4d66d244
          return;
      }
  
-@@ -2036,13 +2342,18 @@ void EeScheduler::waitForEvent()
+@@ -2036,13 +2371,18 @@ void EeScheduler::waitForEvent()
          }
      }
  
@@ -1813,10 +1851,10 @@ index 0000000000000000000000000000000000000000..de75f130eac302ddcf7f964b82019ec4
 +
 +} // namespace ps2x_ipu
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3933fb8df 100644
+index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..9413e3c29bf78f3dc91b394c695a23c263c8e454 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
-@@ -1,7 +1,44 @@
+@@ -1,7 +1,48 @@
 +#include <chrono>
 +#include <mutex>
 +#include <set>
@@ -1829,6 +1867,10 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
 +#include "ps2_vu1_async.h"
 +// Phase 0a draw tagging (PS2X_DRAWTAG=1), defined in ps2_vif1_interpreter.cpp.
 +extern "C" bool ps2xDrawTagOn();
++#include <atomic>
++extern std::atomic<uint64_t> g_ps2xRdStamp;   // PS2X_RD camera stamp (gs_vk_backend.cpp)
++extern std::atomic<bool> g_ps2xRdStampOn;
++extern std::atomic<uint64_t> g_ps2xSmoothSeq;
 +void ps2xDrawTagRegisterChain(const uint8_t *buf, uint32_t size, std::vector<uint32_t> &&segs);
 +#include "ps2_ipu.inl"
 +
@@ -1861,7 +1903,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
  #include <atomic>
  #include <cstring>
  #include <limits>
-@@ -10,6 +47,26 @@
+@@ -10,6 +51,26 @@
  #include <string>
  #include <vector>
  
@@ -1888,7 +1930,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
  namespace
  {
      inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
-@@ -99,6 +156,16 @@ namespace
+@@ -99,6 +160,16 @@ namespace
  
      constexpr uint32_t kGsCsrRegOffset = 0x1000u;
  
@@ -1905,7 +1947,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
      // Atomically apply a 32-bit write to one half (off=0 low dword, off=4 high
      // dword) of the GS CSR register. Bits 0..1 of the low dword (SIGNAL/FINISH) are
      // write-one-to-clear; everything else is a plain merge. Uses compare_exchange
-@@ -355,6 +422,7 @@ bool PS2Memory::initialize(size_t ramSize)
+@@ -355,6 +426,7 @@ bool PS2Memory::initialize(size_t ramSize)
  
          // Initialize I/O registers
          m_ioRegisters.clear();
@@ -1913,7 +1955,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
  
          // Initialize GS registers
          memset(&gs_regs, 0, sizeof(gs_regs));
-@@ -404,18 +472,73 @@ void PS2Memory::resetEeTimers() noexcept
+@@ -404,18 +476,73 @@ void PS2Memory::resetEeTimers() noexcept
      m_eeTimers = {};
  }
  
@@ -1993,7 +2035,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
  
      uint32_t interruptMask = 0u;
      for (size_t index = 0; index < m_eeTimers.size(); ++index)
-@@ -477,6 +600,12 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
+@@ -477,6 +604,12 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
              interruptMask |= 1u << index;
          }
      }
@@ -2006,7 +2048,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
      return interruptMask;
  }
  
-@@ -522,6 +651,9 @@ uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
+@@ -522,6 +655,9 @@ uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
      return nearest;
  }
  
@@ -2016,7 +2058,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
  bool PS2Memory::isScratchpad(uint32_t address) const
  {
      return ps2IsScratchpadAddress(address);
-@@ -686,6 +818,8 @@ uint8_t PS2Memory::read8(uint32_t address)
+@@ -686,6 +822,8 @@ uint8_t PS2Memory::read8(uint32_t address)
      uint32_t vuLimit = 0;
      if (const uint8_t *vuMem = mapVuMemory(physAddr, sizeof(uint8_t), vuOffset, vuLimit))
      {
@@ -2025,7 +2067,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          (void)vuLimit;
          return vuMem[vuOffset];
      }
-@@ -722,6 +856,8 @@ uint16_t PS2Memory::read16(uint32_t address)
+@@ -722,6 +860,8 @@ uint16_t PS2Memory::read16(uint32_t address)
      uint32_t vuLimit = 0;
      if (const uint8_t *vuMem = mapVuMemory(physAddr, sizeof(uint16_t), vuOffset, vuLimit))
      {
@@ -2034,7 +2076,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          return loadScalar<uint16_t>(vuMem, vuOffset, vuLimit, "read16 vu", address);
      }
      else if (isIoRegister(physAddr))
-@@ -746,9 +882,16 @@ uint32_t PS2Memory::read32(uint32_t address)
+@@ -746,9 +886,16 @@ uint32_t PS2Memory::read32(uint32_t address)
      {
          uint32_t off = address & 7;
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -2052,7 +2094,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
              return (uint32_t)(val >> (off * 8));
          }
          uint64_t *reg = gsRegPtr(gs_regs, address);
-@@ -773,6 +916,8 @@ uint32_t PS2Memory::read32(uint32_t address)
+@@ -773,6 +920,8 @@ uint32_t PS2Memory::read32(uint32_t address)
      uint32_t vuLimit = 0;
      if (const uint8_t *vuMem = mapVuMemory(physAddr, sizeof(uint32_t), vuOffset, vuLimit))
      {
@@ -2061,7 +2103,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          return loadScalar<uint32_t>(vuMem, vuOffset, vuLimit, "read32 vu", address);
      }
      else if (isIoRegister(physAddr))
-@@ -793,9 +938,16 @@ uint64_t PS2Memory::read64(uint32_t address)
+@@ -793,9 +942,16 @@ uint64_t PS2Memory::read64(uint32_t address)
      if (isGsPrivReg(address))
      {
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -2079,7 +2121,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          }
          uint64_t *reg = gsRegPtr(gs_regs, address);
          return reg ? *reg : 0;
-@@ -816,6 +968,8 @@ uint64_t PS2Memory::read64(uint32_t address)
+@@ -816,6 +972,8 @@ uint64_t PS2Memory::read64(uint32_t address)
      uint32_t vuLimit = 0;
      if (const uint8_t *vuMem = mapVuMemory(physAddr, sizeof(uint64_t), vuOffset, vuLimit))
      {
@@ -2088,7 +2130,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          return loadScalar<uint64_t>(vuMem, vuOffset, vuLimit, "read64 vu", address);
      }
  
-@@ -854,10 +1008,20 @@ __m128i PS2Memory::read128(uint32_t address)
+@@ -854,10 +1012,20 @@ __m128i PS2Memory::read128(uint32_t address)
      uint32_t vuLimit = 0;
      if (const uint8_t *vuMem = mapVuMemory(physAddr, sizeof(__m128i), vuOffset, vuLimit))
      {
@@ -2109,7 +2151,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
      // 128-bit reads are primarily for quad-word loads in the EE, which are only valid for RAM areas
      // Return zeroes for unsupported areas
      return _mm_setzero_si128();
-@@ -882,6 +1046,8 @@ void PS2Memory::write8(uint32_t address, uint8_t value)
+@@ -882,6 +1050,8 @@ void PS2Memory::write8(uint32_t address, uint8_t value)
          uint32_t vuLimit = 0;
          if (uint8_t *vuMem = mapVuMemory(physAddr, sizeof(uint8_t), vuOffset, vuLimit))
          {
@@ -2118,7 +2160,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
              (void)vuLimit;
              vuMem[vuOffset] = value;
              if (vuMem == m_vu0Code)
-@@ -926,6 +1092,8 @@ void PS2Memory::write16(uint32_t address, uint16_t value)
+@@ -926,6 +1096,8 @@ void PS2Memory::write16(uint32_t address, uint16_t value)
          uint32_t vuLimit = 0;
          if (uint8_t *vuMem = mapVuMemory(physAddr, sizeof(uint16_t), vuOffset, vuLimit))
          {
@@ -2127,7 +2169,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
              storeScalar<uint16_t>(vuMem, vuOffset, vuLimit, value, "write16 vu", address);
              if (vuMem == m_vu0Code)
                  markVU0CodeModified();
-@@ -955,6 +1123,12 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
+@@ -955,6 +1127,12 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
      {
          uint32_t off = address & 7;
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -2140,7 +2182,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          if (regOff == kGsCsrRegOffset)
          {
              // CSR: bits 0..1 of the low dword are write-one-to-clear status bits.
-@@ -966,6 +1140,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
+@@ -966,6 +1144,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
              uint64_t mask = 0xFFFFFFFFULL << (off * 8);
              uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
              *reg = newVal;
@@ -2149,7 +2191,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          }
          return;
      }
-@@ -990,6 +1166,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
+@@ -990,6 +1170,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
          uint32_t vuLimit = 0;
          if (uint8_t *vuMem = mapVuMemory(physAddr, sizeof(uint32_t), vuOffset, vuLimit))
          {
@@ -2158,7 +2200,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
              storeScalar<uint32_t>(vuMem, vuOffset, vuLimit, value, "write32 vu", address);
              if (vuMem == m_vu0Code)
                  markVU0CodeModified();
-@@ -1014,6 +1192,12 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+@@ -1014,6 +1196,12 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
      if (isGsPrivReg(address))
      {
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -2171,7 +2213,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          if (regOff == kGsCsrRegOffset)
          {
              // CSR: bits 0..1 are write-one-to-clear status bits. Done as a single
-@@ -1023,6 +1207,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+@@ -1023,6 +1211,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
              *reg = value;
@@ -2180,7 +2222,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          }
          return;
      }
-@@ -1045,6 +1231,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+@@ -1045,6 +1235,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
          uint32_t vuLimit = 0;
          if (uint8_t *vuMem = mapVuMemory(physAddr, sizeof(uint64_t), vuOffset, vuLimit))
          {
@@ -2189,7 +2231,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
              storeScalar<uint64_t>(vuMem, vuOffset, vuLimit, value, "write64 vu", address);
              if (vuMem == m_vu0Code)
                  markVU0CodeModified();
-@@ -1077,10 +1265,20 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1077,10 +1269,20 @@ void PS2Memory::write128(uint32_t address, __m128i value)
          processVIF0Data(fifoData, sizeof(fifoData));
          return;
      }
@@ -2210,7 +2252,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          processVIF1Data(fifoData, sizeof(fifoData));
          return;
      }
-@@ -1102,6 +1300,8 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1102,6 +1304,8 @@ void PS2Memory::write128(uint32_t address, __m128i value)
          uint32_t vuLimit = 0;
          if (uint8_t *vuMem = mapVuMemory(physAddr, sizeof(__m128i), vuOffset, vuLimit))
          {
@@ -2219,7 +2261,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
              inRange(vuOffset, sizeof(__m128i), vuLimit, "write128 vu", address);
              _mm_storeu_si128(reinterpret_cast<__m128i *>(vuMem + vuOffset), value);
              if (vuMem == m_vu0Code)
-@@ -1124,10 +1324,47 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1124,10 +1328,47 @@ void PS2Memory::write128(uint32_t address, __m128i value)
  
  bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
  {
@@ -2267,7 +2309,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          EeTimer &timer = m_eeTimers[timerIndex];
          switch (timerOffset)
          {
-@@ -1160,6 +1397,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1160,6 +1401,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
  
      if (isGsPrivReg(address))
      {
@@ -2276,7 +2318,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          // NB: unreachable from write8/16/32/64 today since those all funnel IO
          // register writes through addresses in PS2_IO_BASE's range, which is
          // disjoint from PS2_GS_PRIV_REG_BASE; kept correct for direct callers.
-@@ -1179,6 +1418,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1179,6 +1422,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
          return true;
      }
  
@@ -2292,7 +2334,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
      if (address >= 0x10002000 && address <= 0x10002030)
      {
          if (address == 0x10002010)
-@@ -1229,6 +1477,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1229,6 +1481,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
              {
                  const bool wasPath3Masked = m_path3Masked;
                  std::memset(&vif1_regs, 0, sizeof(vif1_regs));
@@ -2300,7 +2342,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
                  m_vif1PendingPath2ImageQwc = 0u;
                  m_vif1PendingPath2DirectHl = false;
                  m_path3Masked = false;
-@@ -1305,12 +1554,119 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1305,12 +1558,119 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
              const uint32_t madr = m_ioRegisters[channelBase + 0x10];
              const uint32_t qwc = m_ioRegisters[channelBase + 0x20];
              m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
@@ -2420,7 +2462,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
              if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) && (m_gsVRAM || channelBase == 0x10008000u))
              {
                  auto enqueueTransfer = [&](uint32_t srcAddr, uint32_t qwCount)
-@@ -1344,7 +1700,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1344,7 +1704,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                      uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
                      uint32_t asp = (chcr >> 4) & 0x3u;
                      const bool tieEnabled = (chcr & (1u << 7)) != 0u;
@@ -2436,7 +2478,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
                      std::vector<uint8_t> chainBuf;
  
                      auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
-@@ -1404,6 +1767,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1404,6 +1771,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
  
                      int tagsProcessed = 0;
                      uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
@@ -2446,7 +2488,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
  
                      while (tagsProcessed < kMaxChainTags)
                      {
-@@ -1480,6 +1846,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1480,6 +1850,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                      asr1 = retAddr;
                                      asp = 2u;
                                  }
@@ -2457,7 +2499,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
                              }
                              tagAddr = addr;
                              break;
-@@ -1510,17 +1880,67 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1510,17 +1884,67 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                              break;
                          }
  
@@ -2525,7 +2567,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
                      m_ioRegisters[channelBase + 0x30] = tagAddr;
                      m_ioRegisters[channelBase + 0x40] = asr0;
                      m_ioRegisters[channelBase + 0x50] = asr1;
-@@ -1535,6 +1955,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1535,6 +1959,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                          pt.srcAddr = 0;
                          pt.qwc = 0;
                          pt.chainData = std::move(chainBuf);
@@ -2534,7 +2576,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
                          if (channelBase == 0x1000A000)
                          {
                              m_pendingGifTransfers.push_back(std::move(pt));
-@@ -1592,6 +2014,126 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+@@ -1592,6 +2018,126 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
          return false;
  
      const uint32_t mode = (chcr >> 2u) & 0x3u;
@@ -2661,7 +2703,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
      if (mode != 0u)
          return false;
  
-@@ -1662,6 +2204,14 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
+@@ -1662,6 +2208,17 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
  
  void PS2Memory::processPendingTransfers()
  {
@@ -2673,10 +2715,13 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
 +        ps2x_vu1async::applyCompletions(*this);
 +        ps2x_vu1async::takeTransfers(*this);
 +    }
++    // PS2X_RD: transfers processed right here (EE thread) carry the camera committed by now
++    if (g_ps2xRdStampOn.load(std::memory_order_relaxed) && (!m_pendingGifTransfers.empty() || !m_pendingVif1Transfers.empty()))
++        g_ps2xRdStamp.store(g_ps2xSmoothSeq.load(std::memory_order_relaxed), std::memory_order_relaxed);
      const bool hadGif = !m_pendingGifTransfers.empty();
      uint32_t observedGifQwc = 0u;
      for (const auto &transfer : m_pendingGifTransfers)
-@@ -1677,6 +2227,7 @@ void PS2Memory::processPendingTransfers()
+@@ -1677,6 +2234,7 @@ void PS2Memory::processPendingTransfers()
          constexpr uint32_t kGifFqcMask = 0x1F000000u;
          uint32_t &gifStat = m_ioRegisters[kGifStat];
          gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
@@ -2684,7 +2729,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
      }
  
      for (size_t idx = 0; idx < m_pendingGifTransfers.size(); ++idx)
-@@ -1806,6 +2357,7 @@ void PS2Memory::processPendingTransfers()
+@@ -1806,6 +2364,7 @@ void PS2Memory::processPendingTransfers()
      {
          if (!p.chainData.empty())
          {
@@ -2692,7 +2737,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
              processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
          }
          else if (p.qwc > 0)
-@@ -1821,6 +2373,7 @@ void PS2Memory::processPendingTransfers()
+@@ -1821,6 +2380,7 @@ void PS2Memory::processPendingTransfers()
              {
                  continue;
              }
@@ -2700,7 +2745,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
              if (p.fromScratchpad)
              {
                  uint32_t bytesLeft = sizeBytes;
-@@ -1859,7 +2412,7 @@ void PS2Memory::processPendingTransfers()
+@@ -1859,7 +2419,7 @@ void PS2Memory::processPendingTransfers()
      }
      m_pendingVif1Transfers.clear();
  
@@ -2709,7 +2754,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          m_gifArbiter->drain();
  
      static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
-@@ -1926,6 +2479,8 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
+@@ -1926,6 +2486,8 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
  
      auto emit = [&](const uint8_t *packetData, uint32_t packetSize)
      {
@@ -2718,7 +2763,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          if (m_gifArbiter)
              m_gifArbiter->submit(GifPathId::Path3, packetData, packetSize, false);
          else if (m_gifPacketCallback)
-@@ -1939,7 +2494,7 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
+@@ -1939,7 +2501,7 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
      }
      m_path3MaskedFifo.clear();
  
@@ -2727,7 +2772,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          m_gifArbiter->drain();
  }
  
-@@ -1959,11 +2514,14 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+@@ -1959,11 +2521,14 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
      }
  
      if (m_gifArbiter)
@@ -2744,7 +2789,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          m_gifArbiter->drain();
  }
  
-@@ -2003,6 +2561,7 @@ void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+@@ -2003,6 +2568,7 @@ void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
  
  bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)
  {
@@ -2752,7 +2797,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
      static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
      static constexpr uint32_t D_STAT = 0x1000E010u;
      static constexpr uint32_t D_CTRL = 0x1000E000u;
-@@ -2195,6 +2754,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
+@@ -2195,6 +2761,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
  
  bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr)
  {
@@ -2760,7 +2805,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
      static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
      static constexpr uint32_t D_STAT = 0x1000E010u;
      static constexpr uint32_t D_CTRL = 0x1000E000u;
-@@ -2280,10 +2840,26 @@ int PS2Memory::pollDmaRegisters()
+@@ -2280,10 +2847,26 @@ int PS2Memory::pollDmaRegisters()
  
  uint32_t PS2Memory::readIORegister(uint32_t address)
  {
@@ -2787,7 +2832,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          const EeTimer &timer = m_eeTimers[timerIndex];
          switch (timerOffset)
          {
-@@ -2302,13 +2878,15 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2302,13 +2885,15 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
  
      if (isGsPrivReg(address))
      {
@@ -2804,7 +2849,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
          }
          if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
-@@ -2317,6 +2895,11 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2317,6 +2902,11 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          return 0u;
      }
  
@@ -2816,7 +2861,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
      if (address >= 0x10002000 && address <= 0x10002030)
      {
          uint32_t val = 0;
-@@ -2361,6 +2944,9 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2361,6 +2951,9 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          {
              if ((address & 0xFF) == 0x00)
              {
@@ -2826,7 +2871,7 @@ index 37b6a4decc5865c7e51fbe9209ce46eafa6ccb27..147188fc8196bd9d87370959a351f8d3
                  uint32_t channelStatus = m_ioRegisters[address] & ~0x100u;
                  m_ioRegisters[address] = channelStatus;
                  return channelStatus;
-@@ -2542,3 +3128,16 @@ void PS2Memory::clearModifiedFlag(uint32_t address, uint32_t size)
+@@ -2542,3 +3135,16 @@ void PS2Memory::clearModifiedFlag(uint32_t address, uint32_t size)
          }
      }
  }
@@ -3874,7 +3919,7 @@ index 8590f1424bd31e23feeb8cd04f6683766043ba8c..080c0ca4f3441288b4aeb730f2159983
 +    return false;
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba708ef50b 100644
+index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..2988af4ffdb0e46ebda4cd9092e53336e3b6ee7b 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -7,6 +7,8 @@
@@ -3886,7 +3931,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
  #include "Kernel/Stubs/Audio.h"
  #include "Kernel/Stubs/GS.h"
  #include "Kernel/Stubs/MPEG.h"
-@@ -20,12 +22,53 @@
+@@ -20,12 +22,602 @@
  #include <algorithm>
  #include <array>
  #include <cstring>
@@ -3928,19 +3973,568 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
 +std::atomic<uint64_t> g_ps2xVsyncTick{0}; // debug: keyscript v<tick>:... polls this
 +
 +struct Ps2xSmoothCam { float ex, ey, ez, ax, ay, az; };
-+extern Ps2xSmoothCam g_ps2xSmoothPrev, g_ps2xSmoothCurr;
-+extern std::atomic<uint64_t> g_ps2xSmoothSeq;
-+extern std::atomic<double> g_ps2xSmoothTCurr, g_ps2xSmoothTPrev;
-+extern int g_ps2xSmoothOn;
++// Weak defaults: the game override defines the real (strong) ones; tools that link the
++// runtime without it (ps2EntryRunner) resolve to these.
++__attribute__((weak)) Ps2xSmoothCam g_ps2xSmoothPrev{};
++__attribute__((weak)) Ps2xSmoothCam g_ps2xSmoothCurr{};
++__attribute__((weak)) std::atomic<uint64_t> g_ps2xSmoothSeq{0};
++__attribute__((weak)) std::atomic<double> g_ps2xSmoothTCurr{0};
++__attribute__((weak)) std::atomic<double> g_ps2xSmoothTPrev{0};
++__attribute__((weak)) int g_ps2xSmoothOn = 0;
++
++// ---- PS2X_INTERP=1 (opt-in, default off): motion-compensated frame interpolation for a
++// 120 Hz present (use with BLACKKAT_120FPS=1). Game timing is untouched: each new game frame
++// (30/s) is block-matched against the previous one on the GPU (1/4-res luma, 32 px blocks,
++// +-96 px search, zero-motion bias, 3x3 vector median), and every present shows the in-between
++// image at t = (now - arrival) / frame interval. Costs one game frame (~33 ms) of latency.
++// Mismatched pixels (occlusion, cuts) fall back to the nearer frame instead of ghosting.
++// PS2X_INTERP_RADIUS (down-texels, default 24), PS2X_INTERP_LOG=0 mutes the 5 s stats,
++// PS2X_INTERP_DUMP=<sec>[:dir] writes prev/curr/motion and the next interpolated presents as PNG.
++namespace
++{
++    std::atomic<uint64_t> s_ipUploadSeq{0};
++    uint64_t s_ipLastHash = 0;
++    bool s_ipActive = false;
++    bool ps2xInterpEnabled()
++    {
++        static const bool v = []() { const char *e = std::getenv("PS2X_INTERP"); return e && e[0] == '1'; }();
++        return v;
++    }
++    uint64_t ps2xIpHash(const std::vector<uint8_t> &b, uint32_t w, uint32_t h)
++    {
++        const size_t words = (static_cast<size_t>(w) * h * 4u) / 8u;
++        if (!w || !h || b.size() < words * 8u)
++            return 0;
++        const uint64_t *p = reinterpret_cast<const uint64_t *>(b.data());
++        uint64_t a = 0x9E3779B97F4A7C15ull, c = 0;
++        for (size_t i = 0; i < words; ++i)
++        {
++            a += p[i];
++            c += a;
++        }
++        return a ^ (c * 0xff51afd7ed558ccdull);
++    }
++
++    const char *kIpCopyFs = R"(#version 330
++uniform sampler2D srcTex; uniform vec2 texSize; out vec4 finalColor;
++void main(){ finalColor = vec4(texture(srcTex, gl_FragCoord.xy / texSize).rgb, 1.0); })";
++    const char *kIpDownFs = R"(#version 330
++uniform sampler2D srcTex; uniform vec2 texSize; out vec4 finalColor;
++void main(){ vec2 o = floor(gl_FragCoord.xy) * 4.0;
++ vec3 c = texture(srcTex, (o + vec2(1.0, 1.0)) / texSize).rgb + texture(srcTex, (o + vec2(3.0, 1.0)) / texSize).rgb
++        + texture(srcTex, (o + vec2(1.0, 3.0)) / texSize).rgb + texture(srcTex, (o + vec2(3.0, 3.0)) / texSize).rgb;
++ float l = dot(c * 0.25, vec3(0.299, 0.587, 0.114)); finalColor = vec4(l, l, l, 1.0); })";
++    const char *kIpMeFs = R"(#version 330
++uniform sampler2D lumPrev; uniform sampler2D lumCurr; uniform vec2 lumSize;
++uniform float radius; uniform float lambda; uniform float zthr; out vec4 finalColor;
++float sad(vec2 b, vec2 v){ float s = 0.0;
++ for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) { vec2 p = b + vec2(float(2*i+1), float(2*j+1));
++   s += abs(texture(lumCurr, p / lumSize).r - texture(lumPrev, (p - v) / lumSize).r); }
++ return s; }
++void main(){ vec2 b = floor(gl_FragCoord.xy) * 4.0 - 2.0;
++ float c0 = sad(b, vec2(0.0)); float best = c0; vec2 bv = vec2(0.0); int R = int(radius);
++ for (int y = -R; y <= R; y += 2) for (int x = -R; x <= R; x += 2) { vec2 v = vec2(float(x), float(y));
++   float c = sad(b, v) + lambda * length(v); if (c < best) { best = c; bv = v; } }
++ vec2 cv = bv; for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { vec2 v = cv + vec2(float(x), float(y));
++   float c = sad(b, v) + lambda * length(v); if (c < best) { best = c; bv = v; } }
++ cv = bv; for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { vec2 v = cv + 0.5 * vec2(float(x), float(y));
++   float c = sad(b, v) + lambda * length(v); if (c < best) { best = c; bv = v; } }
++ if (c0 <= best + zthr) bv = vec2(0.0);
++ bv = clamp(bv, vec2(-31.75), vec2(31.75));
++ finalColor = vec4((bv * 4.0 + 128.0) / 255.0, clamp(best, 0.0, 1.0), 1.0); })";
++    const char *kIpMedFs = R"(#version 330
++uniform sampler2D motTex; uniform vec2 motSize; out vec4 finalColor;
++vec2 V(vec2 p){ vec2 c = texture(motTex, (clamp(p, vec2(0.0), motSize - 1.0) + 0.5) / motSize).rg; return (c * 255.0 - 128.0) * 0.25; }
++void main(){ vec2 c = floor(gl_FragCoord.xy); vec2 v[9]; int k = 0;
++ for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { v[k] = V(c + vec2(float(i), float(j))); k++; }
++ float bd = 1e9; vec2 bv = v[4];
++ for (int a = 0; a < 9; a++) { float d = 0.0; for (int q = 0; q < 9; q++) d += length(v[a] - v[q]); if (d < bd) { bd = d; bv = v[a]; } }
++ finalColor = vec4((bv * 4.0 + 128.0) / 255.0, 0.0, 1.0); })";
++    const char *kIpCompFs = R"(#version 330
++uniform sampler2D prevTex; uniform sampler2D currTex; uniform sampler2D motTex;
++uniform vec2 texSize; uniform vec2 motSize; uniform float t; uniform float zkeep; uniform vec2 udev; out vec4 finalColor;
++float cost(vec2 p, vec2 v){ float c = 0.0;
++ for (int k = 0; k < 5; k++) { vec2 o = (k == 0) ? vec2(0.0) : (k == 1) ? vec2(2.0, 0.0) : (k == 2) ? vec2(-2.0, 0.0) : (k == 3) ? vec2(0.0, 2.0) : vec2(0.0, -2.0);
++   vec3 d = texture(prevTex, (p + o - t * v) / texSize).rgb - texture(currTex, (p + o + (1.0 - t) * v) / texSize).rgb;
++   c += abs(d.r) + abs(d.g) + abs(d.b); }
++ return c; }
++// local detail of the interpolated result for vector v (thin rigging over smooth sky is high)
++float detail(vec2 p, vec2 v){ vec2 q = p + (1.0 - t) * v; vec3 c = texture(currTex, q / texSize).rgb;
++ vec3 x = texture(currTex, (q + vec2(3.0, 0.0)) / texSize).rgb, y = texture(currTex, (q + vec2(0.0, 3.0)) / texSize).rgb;
++ vec3 x2 = texture(currTex, (q - vec2(3.0, 0.0)) / texSize).rgb, y2 = texture(currTex, (q - vec2(0.0, 3.0)) / texSize).rgb;
++ vec3 d = abs(2.0 * c - x - x2) + abs(2.0 * c - y - y2); return d.r + d.g + d.b; }
++void main(){ vec2 p = gl_FragCoord.xy;
++ vec2 v = texture(motTex, (p / 16.0) / motSize).rg * 255.0 - 128.0; // src px
++ // Field consistency: where neighbouring vectors disagree (thin foreground over a differently
++ // moving background) block motion is unreliable; fade to the nearer real frame there.
++ vec2 mc = p / 16.0; float dev = 0.0;
++ for (int k = 0; k < 4; k++) { vec2 o = (k == 0) ? vec2(1.5, 0.0) : (k == 1) ? vec2(-1.5, 0.0) : (k == 2) ? vec2(0.0, 1.5) : vec2(0.0, -1.5);
++   vec2 vn = texture(motTex, (mc + o) / motSize).rg * 255.0 - 128.0; dev = max(dev, length(vn - v)); }
++ float unsure = smoothstep(udev.x, udev.y, dev);
++ // Near-static rescue: thin masts / ropes / HUD over a moving background get the background's
++ // block vector. If a small local motion (|d| <= 3 px) explains the pixel about as well, keep it.
++ if (dot(v, v) > 18.0) {
++   float cf = cost(p, v); vec2 bs = vec2(0.0); float cs = 1e9;
++   for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec2 d = vec2(float(i), float(j)) * 3.0;
++     float c = cost(p, d); if (c < cs) { cs = c; bs = d; } }
++   // Over smooth sky both vectors match; keep whichever shows the thin structure.
++   if (cs * 0.6 - zkeep < cf && detail(p, bs) >= 0.8 * detail(p, v)) v = bs; }
++ vec3 a = texture(prevTex, (p - t * v) / texSize).rgb;
++ vec3 b = texture(currTex, (p + (1.0 - t) * v) / texSize).rgb;
++ vec3 d = abs(a - b); float m = max(d.r, max(d.g, d.b));
++ float w = mix(t, step(0.5, t), smoothstep(0.08, 0.25, m));
++ vec3 c = mix(a, b, w);
++ if (unsure > 0.0) { vec3 nf = (t < 0.5) ? texture(prevTex, p / texSize).rgb : texture(currTex, p / texSize).rgb; c = mix(c, nf, unsure); }
++ finalColor = vec4(c, 1.0); })";
++
++    struct Ps2xInterp
++    {
++        bool tried = false, ok = false;
++        Shader shCopy{}, shD{}, shM{}, shS{}, shC{};
++        int lCopySrc = -1, lCopyTs = -1, lDSrc = -1, lDTs = -1;
++        int lMP = -1, lMC = -1, lMLs = -1, lMR = -1, lML = -1, lMZ = -1;
++        int lSM = -1, lSMs = -1;
++        int lCP = -1, lCC = -1, lCM = -1, lCTs = -1, lCMs = -1, lCT = -1, lCZ = -1, lCU = -1;
++        RenderTexture2D prev{}, curr{}, lumP{}, lumC{}, mot{}, motS{}, out{};
++        bool havePrev = false, haveCurr = false;
++        int fw = 0, fh = 0;
++        uint64_t lastSeq = ~0ull;
++        double tArr = 0.0, dtF = 1.0 / 30.0;
++        float radius = 24.f, lambda = 0.0015f, zthr = 0.08f, zkeep = 0.06f, udev0 = 6.f, udev1 = 15.f;
++        // stats
++        double statT0 = 0.0, lastPresent = 0.0;
++        uint64_t nPresent = 0, nNew = 0, hist[6] = {0, 0, 0, 0, 0, 0};
++        double sumT = 0.0;
++        // dump
++        double dumpAt = -1.0; std::string dumpDir; int dumpLeft = 0, dumpIdx = 0; bool dumpArmed = false;
++    };
++    Ps2xInterp s_ip;
++    int s_ipPaceFps = 0; // PS2X_INTERP_PACE (default on with PS2X_INTERP): own fixed-grid present pacing
++
++    void ipConfTex(Texture2D &t)
++    {
++        SetTextureFilter(t, TEXTURE_FILTER_BILINEAR);
++        SetTextureWrap(t, TEXTURE_WRAP_CLAMP);
++    }
++    RenderTexture2D ipRT(int w, int h)
++    {
++        RenderTexture2D r = LoadRenderTexture(std::max(1, w), std::max(1, h));
++        ipConfTex(r.texture);
++        return r;
++    }
++    void ipFreeRT(RenderTexture2D &r)
++    {
++        if (r.id)
++            UnloadRenderTexture(r);
++        r = RenderTexture2D{};
++    }
++    bool ipLoad(Shader &sh, const char *fs)
++    {
++        sh = LoadShaderFromMemory(nullptr, fs);
++        return sh.id != 0 && sh.id != rlGetShaderIdDefault();
++    }
++    bool ipInit()
++    {
++        Ps2xInterp &I = s_ip;
++        if (!ipLoad(I.shCopy, kIpCopyFs) || !ipLoad(I.shD, kIpDownFs) || !ipLoad(I.shM, kIpMeFs) ||
++            !ipLoad(I.shS, kIpMedFs) || !ipLoad(I.shC, kIpCompFs))
++            return false;
++        I.lCopySrc = GetShaderLocation(I.shCopy, "srcTex"); I.lCopyTs = GetShaderLocation(I.shCopy, "texSize");
++        I.lDSrc = GetShaderLocation(I.shD, "srcTex"); I.lDTs = GetShaderLocation(I.shD, "texSize");
++        I.lMP = GetShaderLocation(I.shM, "lumPrev"); I.lMC = GetShaderLocation(I.shM, "lumCurr");
++        I.lMLs = GetShaderLocation(I.shM, "lumSize"); I.lMR = GetShaderLocation(I.shM, "radius");
++        I.lML = GetShaderLocation(I.shM, "lambda"); I.lMZ = GetShaderLocation(I.shM, "zthr");
++        I.lSM = GetShaderLocation(I.shS, "motTex"); I.lSMs = GetShaderLocation(I.shS, "motSize");
++        I.lCP = GetShaderLocation(I.shC, "prevTex"); I.lCC = GetShaderLocation(I.shC, "currTex");
++        I.lCM = GetShaderLocation(I.shC, "motTex"); I.lCTs = GetShaderLocation(I.shC, "texSize");
++        I.lCMs = GetShaderLocation(I.shC, "motSize"); I.lCT = GetShaderLocation(I.shC, "t"); I.lCZ = GetShaderLocation(I.shC, "zkeep"); I.lCU = GetShaderLocation(I.shC, "udev");
++        if (const char *e = std::getenv("PS2X_INTERP_UNSURE"); e && e[0]) // "lo:hi" px, 0 = off
++        {
++            I.udev0 = static_cast<float>(std::atof(e));
++            const char *c = std::strchr(e, ':');
++            I.udev1 = c ? static_cast<float>(std::atof(c + 1)) : I.udev0 * 2.5f;
++            if (I.udev0 <= 0.f) { I.udev0 = 1e6f; I.udev1 = 2e6f; }
++        }
++        if (const char *e = std::getenv("PS2X_INTERP_ZKEEP"); e && e[0])
++            I.zkeep = static_cast<float>(std::atof(e));
++        if (const char *e = std::getenv("PS2X_INTERP_RADIUS"); e && e[0])
++            I.radius = static_cast<float>(std::clamp(std::atoi(e), 2, 31));
++        if (const char *e = std::getenv("PS2X_INTERP_LAMBDA"); e && e[0])
++            I.lambda = static_cast<float>(std::atof(e));
++        if (const char *e = std::getenv("PS2X_INTERP_ZTHR"); e && e[0])
++            I.zthr = static_cast<float>(std::atof(e));
++        if (const char *e = std::getenv("PS2X_INTERP_DUMP"); e && e[0])
++        {
++            I.dumpAt = std::atof(e);
++            const char *c = std::strchr(e, ':');
++            I.dumpDir = c ? std::string(c + 1) : std::string("/tmp/bk/fps120/shots");
++            I.dumpArmed = true;
++        }
++        return true;
++    }
++    template <typename Fn>
++    void ipPass(RenderTexture2D &rt, Shader &sh, Fn setup)
++    {
++        BeginTextureMode(rt);
++        BeginShaderMode(sh);
++        setup();
++        DrawRectangle(0, 0, rt.texture.width, rt.texture.height, WHITE);
++        EndShaderMode();
++        EndTextureMode();
++    }
++    void ipVec2(Shader &sh, int loc, float x, float y)
++    {
++        const float v[2] = {x, y};
++        SetShaderValue(sh, loc, v, SHADER_UNIFORM_VEC2);
++    }
++    void ipDump(const RenderTexture2D &rt, const char *name)
++    {
++        Image img = LoadImageFromTexture(rt.texture);
++        const std::string path = s_ip.dumpDir + "/ip" + std::to_string(s_ip.dumpIdx) + "_" + name + ".png";
++        ExportImage(img, path.c_str());
++        UnloadImage(img);
++    }
++
++    // Called once per host present, before BeginDrawing. Returns the texture to draw.
++    Texture2D ipFrame(const Texture2D &frameTex, uint32_t presentWidth, uint32_t presentHeight, double now)
++    {
++        Ps2xInterp &I = s_ip;
++        s_ipActive = false;
++        if (!I.tried)
++        {
++            I.tried = true;
++            I.ok = ipInit();
++            std::fprintf(stderr, "[interp] PS2X_INTERP %s (radius=%.0f lambda=%.4f zthr=%.3f)\n",
++                         I.ok ? "on" : "FAILED (shaders)", I.radius, I.lambda, I.zthr);
++        }
++        if (!I.ok)
++            return frameTex;
++        const int fw = static_cast<int>(presentWidth), fh = static_cast<int>(presentHeight);
++        if (fw <= 0 || fh <= 0)
++            return frameTex;
++        if (fw != I.fw || fh != I.fh)
++        {
++            for (RenderTexture2D *r : {&I.prev, &I.curr, &I.lumP, &I.lumC, &I.mot, &I.motS, &I.out})
++                ipFreeRT(*r);
++            I.fw = fw; I.fh = fh;
++            const int lw = std::max(1, fw / 4), lh = std::max(1, fh / 4);
++            const int mw = (lw + 3) / 4, mh = (lh + 3) / 4;
++            I.prev = ipRT(fw, fh); I.curr = ipRT(fw, fh); I.out = ipRT(fw, fh);
++            I.lumP = ipRT(lw, lh); I.lumC = ipRT(lw, lh);
++            I.mot = ipRT(mw, mh); I.motS = ipRT(mw, mh);
++            I.havePrev = I.haveCurr = false;
++            I.lastSeq = ~0ull;
++            std::fprintf(stderr, "[interp] size %dx%d luma %dx%d motion %dx%d\n", fw, fh, lw, lh, mw, mh);
++        }
++        const uint64_t seq = s_ipUploadSeq.load(std::memory_order_relaxed);
++        bool dumpNow = false;
++        if (seq != I.lastSeq)
++        {
++            I.lastSeq = seq;
++            ++I.nNew;
++            std::swap(I.prev, I.curr);
++            std::swap(I.lumP, I.lumC);
++            I.havePrev = I.haveCurr;
++            I.haveCurr = true;
++            const double d = now - I.tArr;
++            if (I.tArr > 0.0 && d > 1.0 / 90.0 && d < 1.0 / 12.0)
++                I.dtF = 0.85 * I.dtF + 0.15 * d;
++            I.tArr = now;
++            ipPass(I.curr, I.shCopy, [&]() {
++                SetShaderValueTexture(I.shCopy, I.lCopySrc, frameTex);
++                ipVec2(I.shCopy, I.lCopyTs, static_cast<float>(frameTex.width), static_cast<float>(frameTex.height));
++            });
++            ipPass(I.lumC, I.shD, [&]() {
++                SetShaderValueTexture(I.shD, I.lDSrc, I.curr.texture);
++                ipVec2(I.shD, I.lDTs, static_cast<float>(fw), static_cast<float>(fh));
++            });
++            if (I.havePrev)
++            {
++                ipPass(I.mot, I.shM, [&]() {
++                    SetShaderValueTexture(I.shM, I.lMP, I.lumP.texture);
++                    SetShaderValueTexture(I.shM, I.lMC, I.lumC.texture);
++                    ipVec2(I.shM, I.lMLs, static_cast<float>(I.lumC.texture.width), static_cast<float>(I.lumC.texture.height));
++                    SetShaderValue(I.shM, I.lMR, &I.radius, SHADER_UNIFORM_FLOAT);
++                    SetShaderValue(I.shM, I.lML, &I.lambda, SHADER_UNIFORM_FLOAT);
++                    SetShaderValue(I.shM, I.lMZ, &I.zthr, SHADER_UNIFORM_FLOAT);
++                });
++                ipPass(I.motS, I.shS, [&]() {
++                    SetShaderValueTexture(I.shS, I.lSM, I.mot.texture);
++                    ipVec2(I.shS, I.lSMs, static_cast<float>(I.mot.texture.width), static_cast<float>(I.mot.texture.height));
++                });
++                if (I.dumpArmed && I.dumpAt >= 0.0 && I.statT0 > 0.0 && now - I.statT0 >= I.dumpAt)
++                {
++                    I.dumpArmed = false;
++                    dumpNow = true;
++                }
++            }
++        }
++        // stats
++        if (I.statT0 <= 0.0)
++            I.statT0 = now;
++        if (I.lastPresent > 0.0)
++        {
++            const double ms = (now - I.lastPresent) * 1000.0;
++            const int b = ms < 7.0 ? 0 : ms < 9.5 ? 1 : ms < 12.0 ? 2 : ms < 17.5 ? 3 : ms < 25.0 ? 4 : 5;
++            ++I.hist[b];
++        }
++        I.lastPresent = now;
++        ++I.nPresent;
++        if (!I.havePrev)
++            return I.haveCurr ? I.curr.texture : frameTex;
++        float t = static_cast<float>(std::clamp((now - I.tArr) / std::max(1e-3, I.dtF), 0.0, 1.0));
++        I.sumT += t;
++        if (dumpNow)
++        {
++            ipDump(I.prev, "prev");
++            ipDump(I.curr, "curr");
++            ipDump(I.motS, "motion");
++            ipDump(I.mot, "motionraw");
++            const float tReal = t;
++            for (float tt : {0.25f, 0.5f, 0.75f})
++            {
++                t = tt;
++                ipPass(I.out, I.shC, [&]() {
++                    SetShaderValueTexture(I.shC, I.lCP, I.prev.texture);
++                    SetShaderValueTexture(I.shC, I.lCC, I.curr.texture);
++                    SetShaderValueTexture(I.shC, I.lCM, I.motS.texture);
++                    ipVec2(I.shC, I.lCTs, static_cast<float>(fw), static_cast<float>(fh));
++                    ipVec2(I.shC, I.lCMs, static_cast<float>(I.motS.texture.width), static_cast<float>(I.motS.texture.height));
++                    SetShaderValue(I.shC, I.lCT, &t, SHADER_UNIFORM_FLOAT);
++                    SetShaderValue(I.shC, I.lCZ, &I.zkeep, SHADER_UNIFORM_FLOAT);
++                    ipVec2(I.shC, I.lCU, I.udev0, I.udev1);
++                });
++                char nm[16];
++                std::snprintf(nm, sizeof(nm), "t%03d", static_cast<int>(tt * 100.0f + 0.5f));
++                ipDump(I.out, nm);
++            }
++            t = tReal;
++            std::fprintf(stderr, "[interp] dump %d written to %s\n", I.dumpIdx++, I.dumpDir.c_str());
++        }
++        ipPass(I.out, I.shC, [&]() {
++            SetShaderValueTexture(I.shC, I.lCP, I.prev.texture);
++            SetShaderValueTexture(I.shC, I.lCC, I.curr.texture);
++            SetShaderValueTexture(I.shC, I.lCM, I.motS.texture);
++            ipVec2(I.shC, I.lCTs, static_cast<float>(fw), static_cast<float>(fh));
++            ipVec2(I.shC, I.lCMs, static_cast<float>(I.motS.texture.width), static_cast<float>(I.motS.texture.height));
++            SetShaderValue(I.shC, I.lCT, &t, SHADER_UNIFORM_FLOAT);
++                    SetShaderValue(I.shC, I.lCZ, &I.zkeep, SHADER_UNIFORM_FLOAT);
++                    ipVec2(I.shC, I.lCU, I.udev0, I.udev1);
++        });
++        static const bool s_log = []() { const char *e = std::getenv("PS2X_INTERP_LOG"); return !(e && e[0] == '0'); }();
++        static double s_lastLog = 0.0;
++        if (s_log && now - (s_lastLog > 0.0 ? s_lastLog : I.statT0) >= 5.0)
++        {
++            const double span = now - (s_lastLog > 0.0 ? s_lastLog : I.statT0);
++            s_lastLog = now;
++            std::fprintf(stderr, "[interp] present=%.1f/s new=%.1f/s dtF=%.2fms meanT=%.2f iv[<7 7-9.5 9.5-12 12-17.5 17.5-25 >25ms]=%llu %llu %llu %llu %llu %llu\n",
++                         I.nPresent / span, I.nNew / span, I.dtF * 1000.0, I.nPresent ? I.sumT / I.nPresent : 0.0,
++                         (unsigned long long)I.hist[0], (unsigned long long)I.hist[1], (unsigned long long)I.hist[2],
++                         (unsigned long long)I.hist[3], (unsigned long long)I.hist[4], (unsigned long long)I.hist[5]);
++            I.nPresent = I.nNew = 0; I.sumT = 0.0;
++            for (auto &h : I.hist) h = 0;
++        }
++        s_ipActive = true;
++        return I.out.texture;
++    }
++}
 +#include "ps2_monitor.inl"
 +extern "C" void ps2x_spu2_pull(int16_t *out, uint32_t frames);
 +extern "C" bool ps2x_spu2_out_enabled();
 +extern "C" void ps2x_spu2_out_disable();
 +
++
++#include <mutex>
++// ---- PS2X_RD=1 (opt-in, default off): camera-only re-rendered in-between frames ----
++// The Vulkan renderer draws every game frame's main 3D pass three more times at in-between cameras
++// (t = 0.25/0.5/0.75 from the previous to the current camera) and publishes [t0, t1, t2, real]
++// (gs_vk_render.inl, g_ps2xRd). Each present on the fixed present grid shows the next image of the
++// newest set (t0, t1, t2, real, then the next set): pair with BLACKKAT_120FPS=1 (4 presents per
++// 30 fps game frame). Costs ~3/4 of a game frame of latency. Falls back to the normal frame when no
++// set is recent (menus, FMVs, other backends).
++// PS2X_RD_DUMP=<sec>:<count>[:dir] writes the next <count> moving sets as PPM (t0,t1,t2,real).
++struct Ps2xRdFrames { std::mutex m; uint64_t seq = 0; uint32_t w = 0, h = 0; int moved = 0; int idx = -1; bool taken = true; double t = 0;
++                      const uint8_t *img[4] = {}; std::atomic<uint32_t> released{0}; };
++extern Ps2xRdFrames g_ps2xRd;
++namespace
++{
++    bool ps2xRdEnabled()
++    {
++        static const bool v = []() { const char *e = std::getenv("PS2X_RD"); return e && e[0] == '1'; }();
++        return v;
++    }
++    // the images live in the renderer's mapped readback buffer `idx` until this side releases it
++    struct RdSet { const uint8_t *img[4] = {}; int idx = -1; uint32_t w = 0, h = 0; int moved = 0; bool valid = false; double at = 0.0; };
++    bool s_rdShown = false; // the present shows an RD image: drawn without blending (GS alpha is not opacity)
++    void rdRelease(RdSet &s)
++    {
++        if (s.valid && s.idx >= 0) g_ps2xRd.released.fetch_or(1u << s.idx);
++        s.valid = false; s.idx = -1;
++    }
++    Texture2D rdFrame(const Texture2D &frameTex, double now)
++    {
++        static Texture2D tex{};
++        static uint32_t tw = 0, th = 0;
++        static RdSet cur, pend;
++        s_rdShown = false;
++        static uint64_t seq = 0;
++        static int step = 0, shown = -1, pendWait = 0;
++        static double t0 = 0.0;
++        static uint64_t nSets = 0, nMoving = 0, nShow[4] = {0, 0, 0, 0}, nFall = 0, nUp = 0, nDrop = 0, nSkip = 0;
++        static double upMs = 0.0;
++        static double dumpAt = -1.0; static int dumpLeft = 0, dumpIdx = 0; static std::string dumpDir = "/tmp";
++        static bool init = false;
++        if (!init)
++        {
++            init = true;
++            t0 = now;
++            if (const char *e = std::getenv("PS2X_RD_DUMP"); e && e[0])
++            {
++                double s = 0; int n = 0; char dir[512] = {0};
++                const int k = std::sscanf(e, "%lf:%d:%511s", &s, &n, dir);
++                if (k >= 2) { dumpAt = now + s; dumpLeft = n; if (k == 3) dumpDir = dir; }
++            }
++        }
++        RdSet in;
++        {
++            std::lock_guard<std::mutex> g(g_ps2xRd.m);
++            if (g_ps2xRd.seq != seq && g_ps2xRd.idx >= 0 && !g_ps2xRd.taken)
++            {
++                seq = g_ps2xRd.seq;
++                g_ps2xRd.taken = true;
++                in.idx = g_ps2xRd.idx; in.moved = g_ps2xRd.moved; in.w = g_ps2xRd.w; in.h = g_ps2xRd.h;
++                for (int k = 0; k < 4; ++k) in.img[k] = g_ps2xRd.img[k];
++                in.valid = true;
++            }
++        }
++        if (in.valid)
++        {
++            if (pend.valid)
++            {   // two sets waiting: the current one ends early (its remaining in-betweens are skipped) so no game frame is lost
++                if (cur.valid && cur.moved && step < 4) ++nSkip; else ++nDrop;
++                rdRelease(cur); cur = pend; pend.valid = false; pend.idx = -1; step = 0; shown = -1;
++            }
++            pend = in;
++            pend.at = now; pendWait = 0;
++            ++nSets; if (pend.moved) ++nMoving;
++            if (dumpLeft > 0 && dumpAt >= 0.0 && now >= dumpAt && pend.moved)
++            {
++                for (int k = 0; k < 4; ++k)
++                {
++                    char path[700];
++                    std::snprintf(path, sizeof(path), "%s/rd_%03d_%d.ppm", dumpDir.c_str(), dumpIdx, k);
++                    if (FILE *f = std::fopen(path, "wb"))
++                    {
++                        const uint32_t w = pend.w, h = pend.h;
++                        std::fprintf(f, "P6\n%u %u\n255\n", w, h);
++                        std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3u);
++                        for (size_t i = 0, n = static_cast<size_t>(w) * h; i < n; ++i)
++                        { rgb[i * 3] = pend.img[k][i * 4]; rgb[i * 3 + 1] = pend.img[k][i * 4 + 1]; rgb[i * 3 + 2] = pend.img[k][i * 4 + 2]; }
++                        std::fwrite(rgb.data(), 1, rgb.size(), f);
++                        std::fclose(f);
++                    }
++                }
++                std::fprintf(stderr, "[rd:present] dumped set %d (%ux%u) seq %llu to %s\n", dumpIdx, pend.w, pend.h, (unsigned long long)seq, dumpDir.c_str());
++                ++dumpIdx; --dumpLeft;
++            }
++        }
++        // advance: the next set starts once the current one has shown its real frame; a set that waits more
++        // than one present makes the current one jump to its real frame (bounded latency)
++        // even steps: every set shows t0 t1 t2 real on 4 consecutive presents; the next set starts after the real one (a
++        // late set repeats the real frame: a stall, never a time jump). A set that keeps arriving a whole set early starts
++        // one step late (t0 skipped) to trim the latency back (counted as trimmed).
++        static int early = 0; static uint64_t nTrim = 0;
++        if (pend.valid)
++        {
++            if (!cur.valid || !cur.moved || step >= 4 || now - cur.at > 0.15)
++            {
++                const bool wasEarly = cur.valid && cur.moved && pendWait >= 3; // waited 3+ presents: about a set of latency
++                early = wasEarly ? early + 1 : 0;
++                rdRelease(cur); cur = pend; pend.valid = false; pend.idx = -1; step = 0; shown = -1;
++                if (early >= 8 && cur.moved) { step = 1; early = 0; ++nTrim; }
++            }
++            else ++pendWait;
++        }
++        (void)nTrim;
++        const uint32_t fw = static_cast<uint32_t>(frameTex.width), fh = static_cast<uint32_t>(frameTex.height);
++        static int s_dimLog = 0;
++        if (cur.valid && (cur.w != fw || cur.h < fh) && s_dimLog < 3) { ++s_dimLog; std::fprintf(stderr, "[rd:present] set %ux%u does not cover the frame %ux%u: normal frame\n", cur.w, cur.h, fw, fh); }
++        Texture2D out = frameTex;
++        // the set is the main target's blit source region (may be taller than the display): its top rows
++        if (cur.valid && now - cur.at < 0.15 && cur.w == fw && cur.h >= fh && cur.img[3])
++        {
++            // moved = number of in-betweens n: presents 0..3 show image min(step * (n + 1) / 4, n), n = the real frame
++            int idx = 3;
++            if (cur.moved > 0) { const int k = std::min(step * (cur.moved + 1) / 4, cur.moved); idx = k < cur.moved ? k : 3; }
++            ++step;
++            if (!tex.id || tw != fw || th != fh)
++            {
++                if (tex.id) UnloadTexture(tex);
++                Image im{const_cast<uint8_t *>(cur.img[3]), static_cast<int>(fw), static_cast<int>(fh), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
++                tex = LoadTextureFromImage(im);
++                SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
++                tw = fw; th = fh; shown = -1;
++            }
++            if (idx != shown)
++            {
++                const auto u0 = std::chrono::steady_clock::now();
++                UpdateTexture(tex, cur.img[idx]);
++                upMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - u0).count();
++                ++nUp;
++                shown = idx;
++            }
++            ++nShow[idx];
++            out = tex;
++            s_rdShown = true;
++            {
++                static double plAt = -2.0, pdAt = -2.0; static int plLeft = 0, pdLeft = 0, pdN = 0; static std::string pdDir;
++                if (plAt < -1.0)
++                {
++                    plAt = pdAt = -1.0;
++                    if (const char *e = std::getenv("PS2X_RD_PLOG"); e && e[0]) { double a = 0; int n = 0; if (std::sscanf(e, "%lf:%d", &a, &n) == 2) { plAt = t0 + a; plLeft = n; } }
++                    if (const char *e = std::getenv("PS2X_RD_PDUMP"); e && e[0]) { double a = 0; int n = 0; char d[512] = {0}; if (std::sscanf(e, "%lf:%d:%511s", &a, &n, d) == 3) { pdAt = t0 + a; pdLeft = n; pdDir = d; } }
++                }
++                if (plLeft > 0 && plAt >= 0.0 && now >= plAt) { --plLeft; std::fprintf(stderr, "[rd:plog] %.4f set %llu img %d\n", now, (unsigned long long)seq, idx); }
++                if (pdLeft > 0 && pdAt >= 0.0 && now >= pdAt)
++                {
++                    --pdLeft;
++                    char path[700]; std::snprintf(path, sizeof(path), "%s/p_%04d.pgm", pdDir.c_str(), pdN++);
++                    if (FILE *f = std::fopen(path, "wb"))
++                    {
++                        const uint32_t ow = fw / 4u, oh = fh / 4u;
++                        std::fprintf(f, "P5\n%u %u\n255\n", ow, oh);
++                        std::vector<uint8_t> g(static_cast<size_t>(ow) * oh);
++                        for (uint32_t y = 0; y < oh; ++y)
++                            for (uint32_t x = 0; x < ow; ++x)
++                            {
++                                const uint8_t *px = cur.img[idx] + (static_cast<size_t>(y * 4u) * fw + x * 4u) * 4u;
++                                g[static_cast<size_t>(y) * ow + x] = static_cast<uint8_t>((px[0] * 77 + px[1] * 150 + px[2] * 29) >> 8);
++                            }
++                        std::fwrite(g.data(), 1, g.size(), f);
++                        std::fclose(f);
++                    }
++                }
++            }
++        }
++        else
++            ++nFall;
++        static const bool s_log = []() { const char *e = std::getenv("PS2X_RD_LOG"); return !(e && e[0] == '0'); }();
++        if (s_log && now - t0 >= 5.0)
++        {
++            std::fprintf(stderr, "[rd:present] %.1fs: sets %llu (moving %llu, dropped %llu, cut short %llu) | shown t0 %llu t1 %llu t2 %llu real %llu, normal frame %llu | uploads %llu (%.2f ms each)\n",
++                         now - t0, (unsigned long long)nSets, (unsigned long long)nMoving, (unsigned long long)nDrop, (unsigned long long)nSkip,
++                         (unsigned long long)nShow[0], (unsigned long long)nShow[1], (unsigned long long)nShow[2], (unsigned long long)nShow[3],
++                         (unsigned long long)nFall, (unsigned long long)nUp, nUp ? upMs / nUp : 0.0);
++            t0 = now; nSets = nMoving = nFall = nUp = nDrop = nSkip = 0; upMs = 0.0;
++            for (auto &v : nShow) v = 0;
++        }
++        return out;
++    }
++}
  
  namespace ps2_stubs
  {
-@@ -373,6 +416,7 @@ namespace
+@@ -373,6 +965,7 @@ namespace
      }
  }
  
@@ -3948,7 +4542,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
  static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
  {
      static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
-@@ -401,7 +445,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -401,7 +994,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
          return;
      }
  
@@ -3958,7 +4552,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
      uint32_t width = 0u;
      uint32_t height = 0u;
      uint32_t displayFbp = 0u;
-@@ -414,7 +459,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -414,7 +1008,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                     &sourceFbp,
                                                     &usedPreferredDisplaySource))
      {
@@ -3967,7 +4561,23 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
          UpdateTexture(tex, blank.data);
          UnloadImage(blank);
          outWidth = FB_WIDTH;
-@@ -450,13 +495,35 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -425,6 +1019,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+         return;
+     }
+ 
++    if (ps2xInterpEnabled())
++    {
++        const uint64_t h = ps2xIpHash(s_scratch, width, height);
++        if (h != s_ipLastHash)
++        {
++            s_ipLastHash = h;
++            s_ipUploadSeq.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
+     PS2_IF_AGRESSIVE_LOGS({
+         static uint32_t s_uploadDebugCount = 0u;
+         if (s_uploadDebugCount < 128u ||
+@@ -450,13 +1053,35 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      s_lastWidth = width;
      s_lastHeight = height;
  
@@ -4006,7 +4616,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
          const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
          for (uint32_t y = 0; y < copyHeight; ++y)
          {
-@@ -668,42 +735,121 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -668,42 +1293,122 @@ bool PS2Runtime::syncCoreSubsystems()
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                      { m_gs.processGIFPacket(data, size); });
      m_memory.setGifArbiter(&m_gifArbiter);
@@ -4092,6 +4702,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
 +                                         wsSave[4] = m_vu1.state().vf[14][0];
 +                                         m_vu1.state().vf[14][0] *= s_ws.s;
 +                                     }
++                                     { extern void ps2xDbgMscal(uint32_t, const uint8_t *); ps2xDbgMscal(startPC, m_memory.getVU1Data()); }
                                       m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                     m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                     m_gs, &m_memory, startPC, top, itop, 65536);
@@ -4146,7 +4757,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
      resetIop();
      m_vu0.reset();
      m_vu1.reset();
-@@ -731,12 +877,117 @@ bool PS2Runtime::initialize(const char *title)
+@@ -731,12 +1436,128 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
@@ -4263,13 +4874,93 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
 +            if (v >= 0 && v <= 360)
 +                presentFps = v;
 +        }
-+        SetTargetFPS(presentFps);
++        // PS2X_PRESENT_PACE=1: the same fixed-grid pacing without PS2X_INTERP (e.g. PS2X_SMOOTH pan).
++        const char *ePace = std::getenv("PS2X_PRESENT_PACE");
++        if (presentFps > 0 && ((ps2xInterpEnabled() && !(std::getenv("PS2X_INTERP_PACE") && std::getenv("PS2X_INTERP_PACE")[0] == '0')) ||
++                               ps2xRdEnabled() || (ePace && ePace[0] == '1')))
++        {
++            // Pace presents on a fixed grid just before drawing, so the latch/upload cost of a
++            // vsync tick does not shift the present (raylib's cap waits after the swap instead).
++            s_ipPaceFps = presentFps;
++            SetTargetFPS(0);
++        }
++        else
++            SetTargetFPS(presentFps);
 +        if (presentFps != 60)
 +            std::fprintf(stderr, "[present] host present cap %d fps (game logic unchanged; BLACKKAT_60FPS stays off)\n", presentFps);
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1396,6 +1647,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1088,6 +1909,44 @@ namespace
+     }
+ }
+ 
++// PS2X_OVR_ATOMIC=<n> (default 64, 0 = off): a host override that replaces a generated function often
++// calls the original through a saved pointer and then post-processes guest memory (e.g. the
++// widescreen hook on 0x1530D8 scales m[0][0] after the original builds the matrix). If an EE
++// checkpoint fires inside that original call (VU1-async blocked time is charged as EE cycles at
++// checkpoints, so a vblank can come due), the generated code returns early with ctx->pc inside the
++// original, the override's post-processing runs on stale data, and the scheduler later resumes and
++// finishes the original, overwriting the fix-up. Overrides are therefore run through a trampoline
++// that defers the first <n> checkpoints of each top-level override call (n bounds the delay for
++// overrides that wait in guest loops). Runtime stub bindings (game_overrides.cpp) are not wrapped.
++thread_local int t_ps2xOvrDepth = 0;
++thread_local uint32_t t_ps2xOvrBudget = 0;
++bool g_ps2xBindingStubs = false;
++namespace
++{
++    uint32_t ps2xOvrAtomicBudget()
++    {
++        static const uint32_t v = [] { const char *e = std::getenv("PS2X_OVR_ATOMIC"); return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 64u; }();
++        return v;
++    }
++    constexpr size_t kOvrSlots = 256;
++    PS2Runtime::RecompiledFunction g_ovrFn[kOvrSlots] = {};
++    size_t g_ovrN = 0;
++    struct OvrAtomicGuard
++    {
++        OvrAtomicGuard() { if (t_ps2xOvrDepth++ == 0) t_ps2xOvrBudget = ps2xOvrAtomicBudget(); }
++        ~OvrAtomicGuard() { if (--t_ps2xOvrDepth == 0) t_ps2xOvrBudget = 0; }
++    };
++    template <size_t N>
++    void ovrTramp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
++    {
++        OvrAtomicGuard g;
++        g_ovrFn[N](rdram, ctx, rt);
++    }
++    template <size_t... I>
++    constexpr std::array<PS2Runtime::RecompiledFunction, sizeof...(I)> ovrTramps(std::index_sequence<I...>) { return {&ovrTramp<I>...}; }
++    const std::array<PS2Runtime::RecompiledFunction, kOvrSlots> g_ovrTramps = ovrTramps(std::make_index_sequence<kOvrSlots>{});
++}
++
+ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
+ {
+     uint32_t slot = 0u;
+@@ -1100,13 +1959,22 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
+         return false;
+     }
+ 
++    if (func && !g_ps2xBindingStubs && ps2xOvrAtomicBudget() != 0u && g_ps2RecompiledFunctionTable[slot] != nullptr && g_ovrN < kOvrSlots)
++    {
++        g_ovrFn[g_ovrN] = func;
++        func = g_ovrTramps[g_ovrN++];
++    }
+     g_ps2RecompiledFunctionTable[slot] = func;
+     return true;
+ }
+ 
+ bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
+ {
+-    return replaceFunction(address, func);
++    uint32_t slot = 0u;
++    if (!generatedFunctionTableSlot(address, slot))
++        return replaceFunction(address, func); // logs the error
++    g_ps2RecompiledFunctionTable[slot] = func;
++    return true;
+ }
+ 
+ bool PS2Runtime::hasFunction(uint32_t address) const
+@@ -1396,6 +2264,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
  
      RecompiledFunction targetFn = lookupFunction(targetPc);
      const uint32_t entryPc = ctx->pc;
@@ -4277,7 +4968,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
      targetFn(rdram, ctx, this);
  
      if (isStopRequested() || ctx->pc == 0u)
-@@ -1403,7 +1655,13 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1403,7 +2272,13 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          return false;
      }
  
@@ -4292,7 +4983,7 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
      {
          ctx->pc = fallthroughPc;
      }
-@@ -2386,66 +2644,441 @@ void PS2Runtime::run()
+@@ -2386,66 +3261,495 @@ void PS2Runtime::run()
          gameThreadFinished.store(true, std::memory_order_release); });
  
      uint64_t tick = 0;
@@ -4547,6 +5238,53 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
 +            }
 +        }
 +
++        Texture2D presentTex = frameTex;
++        if (ps2xInterpEnabled() || s_ipPaceFps > 0)
++        {
++            auto ipNow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
++            double nowS = ipNow();
++            if (s_ipPaceFps > 0)
++            {
++                static double s_next = 0.0;
++                const double period = 1.0 / s_ipPaceFps;
++                double cand = s_next + period;
++                if (s_next <= 0.0 || nowS > cand + period)
++                    cand = nowS;
++                s_next = cand;
++                if (s_next - nowS > 0.0015)
++                    std::this_thread::sleep_for(std::chrono::duration<double>(s_next - nowS - 0.0012));
++                while ((nowS = ipNow()) < s_next)
++                    std::this_thread::yield();
++            }
++            if (ps2xInterpEnabled())
++                presentTex = ipFrame(frameTex, presentWidth, presentHeight, nowS);
++            else if (ps2xRdEnabled())
++                presentTex = rdFrame(frameTex, nowS);
++        }
++        if (const char *ps = std::getenv("PS2X_PRESENT_STATS"); !ps2xInterpEnabled() && ps && ps[0] == '1')
++        {
++            // Same present-interval histogram as [interp], for the non-interpolated paths.
++            static double s_t0 = 0.0, s_last = 0.0;
++            static uint64_t s_n = 0, s_h[6] = {0, 0, 0, 0, 0, 0};
++            const double nowS = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++            if (s_t0 <= 0.0)
++                s_t0 = nowS;
++            if (s_last > 0.0)
++            {
++                const double ms = (nowS - s_last) * 1000.0;
++                ++s_h[ms < 7.0 ? 0 : ms < 9.5 ? 1 : ms < 12.0 ? 2 : ms < 17.5 ? 3 : ms < 25.0 ? 4 : 5];
++            }
++            s_last = nowS;
++            ++s_n;
++            if (nowS - s_t0 >= 5.0)
++            {
++                std::fprintf(stderr, "[present] present=%.1f/s iv[<7 7-9.5 9.5-12 12-17.5 17.5-25 >25ms]=%llu %llu %llu %llu %llu %llu\n",
++                             s_n / (nowS - s_t0), (unsigned long long)s_h[0], (unsigned long long)s_h[1], (unsigned long long)s_h[2],
++                             (unsigned long long)s_h[3], (unsigned long long)s_h[4], (unsigned long long)s_h[5]);
++                s_t0 = nowS; s_n = 0;
++                for (auto &h : s_h) h = 0;
++            }
++        }
          BeginDrawing();
 +        // Sample F8/F9 as soon as input is pumped so an early press is queued
 +        // for the next vsync safe point (maybeLoad re-arms until first present).
@@ -4612,7 +5350,8 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
              (screenHeight - dstHeight) * 0.5f,
              dstWidth,
              dstHeight};
-+        if (g_ps2xSmoothOn)
+-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        if (g_ps2xSmoothOn && !s_ipActive) // PS2X_INTERP replaces the pan
 +        {
 +            // Fallback if the look-at hook never committed: the main camera eye/at live
 +            // at 0x30CD58 / 0x30CD68 (see FUN_00102b18 a1/a2). Sample on value change.
@@ -4741,7 +5480,14 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
 +                             stale && !menu ? " stale" : "");
 +            }
 +        }
-         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        if (s_rdShown)
++        {   // PS2X_RD image: GS alpha is not opacity; keep the framebuffer alpha
++            rlSetBlendFactorsSeparate(RL_ONE, RL_ZERO, RL_ZERO, RL_ONE, RL_FUNC_ADD, RL_FUNC_ADD);
++            BeginBlendMode(BLEND_CUSTOM_SEPARATE);
++        }
++        DrawTexturePro(presentTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        if (s_rdShown)
++            EndBlendMode();
 +        if (!s_winShotPath.empty() && winFbW > 0 && winFbH > 0)
 +        {
 +            // PS2X_SHOT_WINDOW=1: with each PS2X_SHOT also save the whole window framebuffer.
@@ -4765,3 +5511,27 @@ index 45cb9d267ec998c92f1951d3bc22e7d4c686851e..8952eaaa184bbd3255597d45c59053ba
          if (WindowShouldClose())
          {
              RUNTIME_LOG("[run] window close requested, breaking out of loop");
+diff --git a/ps2xRuntime/src/lib/game_overrides.cpp b/ps2xRuntime/src/lib/game_overrides.cpp
+index 1e38bd4156f5f4419f23e5649c7cd13e828951af..9f284cf28d9afd62632adb5ac431d6928a037f4e 100644
+--- a/ps2xRuntime/src/lib/game_overrides.cpp
++++ b/ps2xRuntime/src/lib/game_overrides.cpp
+@@ -87,6 +87,7 @@ namespace
+         return std::nullopt;
+     }
+ }
++extern bool g_ps2xBindingStubs; // ps2_runtime.cpp (PS2X_OVR_ATOMIC)
+ namespace ps2_game_overrides
+ {
+     AutoRegister::AutoRegister(const Descriptor &descriptor)
+@@ -116,7 +117,10 @@ namespace ps2_game_overrides
+             return false;
+         }
+ 
+-        return runtime.replaceFunction(address, resolved.value());
++        g_ps2xBindingStubs = true; // runtime stubs: not wrapped by the PS2X_OVR_ATOMIC trampoline
++        const bool ok = runtime.replaceFunction(address, resolved.value());
++        g_ps2xBindingStubs = false;
++        return ok;
+     }
+ 
+     void applyMatching(PS2Runtime &runtime,

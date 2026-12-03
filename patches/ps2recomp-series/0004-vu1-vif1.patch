@@ -958,10 +958,10 @@ index 0000000000000000000000000000000000000000..4f0c169094b0c43f4322b82b183456aa
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_vu1_async.inl b/ps2xRuntime/src/lib/ps2_vu1_async.inl
 new file mode 100644
-index 0000000000000000000000000000000000000000..2ca7cb3a74688f02cf3ea594d21d1b1f460ad399
+index 0000000000000000000000000000000000000000..9b3ced6e4f933ec3eba52a12913aece19a756900
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/ps2_vu1_async.inl
-@@ -0,0 +1,1242 @@
+@@ -0,0 +1,1331 @@
 +// ps2_vu1_async.inl - asynchronous VIF1 + VU1 + GIF worker (default on; PS2X_VU1_THREAD=0 disables).
 +// Included at the end of ps2_memory.cpp (needs PS2Memory internals; no header change).
 +//
@@ -1020,6 +1020,8 @@ index 0000000000000000000000000000000000000000..2ca7cb3a74688f02cf3ea594d21d1b1f
 +            bool hadVif1 = false;
 +            size_t bytes = 0;
 +            uint32_t fbrst = 0;
++            uint64_t camSeq = 0; // PS2X_RD: camera sequence at kick time
++            uint64_t dbgVs = 0;  // PS2X_VU1_MTXLOG: EE vsync count at kick
 +        };
 +        struct Completion
 +        {
@@ -1079,6 +1081,7 @@ index 0000000000000000000000000000000000000000..2ca7cb3a74688f02cf3ea594d21d1b1f
 +
 +        thread_local bool tlsIsWorker = false;
 +        thread_local uint32_t tlsJobFbrst = 0;
++        thread_local uint64_t tlsJobVs = 0;
 +        thread_local bool tlsVpuSet = false;
 +        thread_local uint32_t tlsVpuBits = 0;
 +        std::function<uint32_t()> g_readFbrst;
@@ -1339,6 +1342,7 @@ index 0000000000000000000000000000000000000000..2ca7cb3a74688f02cf3ea594d21d1b1f
 +
 +        void runJobItems(PS2Memory *mem, const Job &job)
 +        {
++            if (job.camSeq) g_ps2xRdStamp.store(job.camSeq, std::memory_order_relaxed);
 +            for (const Item &it : job.items)
 +            {
 +                if (it.csrClear)
@@ -1392,6 +1396,7 @@ index 0000000000000000000000000000000000000000..2ca7cb3a74688f02cf3ea594d21d1b1f
 +                    try
 +                    {
 +                        tlsJobFbrst = job.fbrst;
++                        tlsJobVs = job.dbgVs;
 +                        tlsVpuSet = false;
 +                        runJobItems(mem, job);
 +                    }
@@ -1999,6 +2004,18 @@ index 0000000000000000000000000000000000000000..2ca7cb3a74688f02cf3ea594d21d1b1f
 +    }
 +
 +    // EE thread, from processPendingTransfers(): move GIF + VIF1 transfers into a worker job.
++    // PS2X_VU1_KICKLOG debug: ring of the last 40 big VIF1 jobs (kick-time data), dumped by ps2xDbgKickDump()
++    struct DbgKick { uint64_t vs = 0, ms = 0; std::vector<uint8_t> d; };
++    static std::mutex g_dkM;
++    static DbgKick g_dk[40];
++    static uint64_t g_dkN = 0;
++    static void ps2xDbgKickRingPush(uint64_t vs, uint64_t ms, const Job &job)
++    {
++        std::lock_guard<std::mutex> lk(g_dkM);
++        DbgKick &k = g_dk[g_dkN++ % 40];
++        k.vs = vs; k.ms = ms; k.d.clear();
++        for (const Item &it : job.items) if (!it.gif) k.d.insert(k.d.end(), it.data.begin(), it.data.end());
++    }
 +    void takeTransfers(PS2Memory &mem)
 +    {
 +        State &s = st();
@@ -2080,10 +2097,32 @@ index 0000000000000000000000000000000000000000..2ca7cb3a74688f02cf3ea594d21d1b1f
 +            }
 +        };
 +        job.fbrst = g_readFbrst ? g_readFbrst() : 0u;
++        job.dbgVs = s.vsyncN;
++        job.camSeq = g_ps2xRdStampOn.load(std::memory_order_relaxed) ? g_ps2xSmoothSeq.load(std::memory_order_relaxed) : 0u;
 +        job.hadGif = !mem.m_pendingGifTransfers.empty();
 +        job.hadVif1 = !mem.m_pendingVif1Transfers.empty();
 +        take(mem.m_pendingGifTransfers, true);
 +        take(mem.m_pendingVif1Transfers, false);
++        {   // PS2X_VU1_KICKLOG=1 (debug): one line per job at kick: vsync, time, bytes, data hash, FINISH flag
++            static const bool s_kl = [] { const char *e = std::getenv("PS2X_VU1_KICKLOG"); return e && e[0] == '1'; }();
++            if (s_kl)
++            {
++                uint64_t x = 1469598103934665603ull;
++                bool fin = false;
++                for (const Item &it : job.items)
++                {
++                    const uint8_t *p = it.data.data();
++                    const size_t n = it.data.size();
++                    size_t i = 0;
++                    for (; i + 8 <= n; i += 8) { uint64_t w; std::memcpy(&w, p + i, 8); x = (x ^ w) * 1099511628211ull; }
++                    for (; i < n; ++i) x = (x ^ p[i]) * 1099511628211ull;
++                    if (it.gif && gifHasFinish(it.data)) fin = true;
++                }
++                if (job.hadVif1 && job.bytes >= 200000u) ps2xDbgKickRingPush(s.vsyncN, nowNs() / 1000000ull, job);
++                std::fprintf(stderr, "[kj] %llu %lld %zu %016llx %c%c%c\n", (unsigned long long)s.vsyncN, (long long)(nowNs() / 1000000ull), job.bytes,
++                             (unsigned long long)x, job.hadGif ? 'G' : '-', job.hadVif1 ? 'V' : '-', fin ? 'F' : '-');
++            }
++        }
 +        mem.m_pendingGifTransfers.clear();
 +        mem.m_pendingVif1Transfers.clear();
 +        // Debug: PS2X_VU1_THREAD_INLINE=1 runs the job right here on the EE thread
@@ -2117,11 +2156,15 @@ index 0000000000000000000000000000000000000000..2ca7cb3a74688f02cf3ea594d21d1b1f
 +            return;
 +        }
 +        // Backpressure: the EE must not run unboundedly ahead of the worker (input lag, memory).
-+        // PS2X_VU1_THREAD_MAXJOBS=<n> (default 32 jobs in flight).
++        // PS2X_VU1_THREAD_MAXJOBS=<n> (default 8 jobs in flight; 32 was the old default).
++        // 2026-12-03: with 32 the EE ran over a frame ahead of the worker (frame starts alternated
++        // 3/1 vsyncs apart and some frames took 4-5 vsyncs); every such long frame showed one frame
++        // drawn from a wrong (~17 deg rotated) view on the Ape Island hill. 8 keeps the 2-vsync
++        // cadence and showed none, at the same fps.
 +        static const uint64_t s_maxJobs = []() -> uint64_t {
 +            const char *e = std::getenv("PS2X_VU1_THREAD_MAXJOBS");
 +            const long v = e ? std::atol(e) : 0;
-+            return v > 0 ? static_cast<uint64_t>(v) : 32u;
++            return v > 0 ? static_cast<uint64_t>(v) : 8u;
 +        }();
 +        if (s.submittedAtomic.load(std::memory_order_relaxed) - s.finishedAtomic.load(std::memory_order_acquire) > s_maxJobs)
 +        {
@@ -2204,6 +2247,52 @@ index 0000000000000000000000000000000000000000..2ca7cb3a74688f02cf3ea594d21d1b1f
 +        return true;
 +    }
 +} // namespace ps2x_vu1async
++
++// PS2X_VU1_MTXLOG=1 (debug): per EE vsync (job kick time), one line listing each VU1 program run
++// with a hash of VU1 data rows 0..15 and 16..31 at its first MSCAL in that vsync, plus its run count.
++void ps2xDbgMscal(uint32_t pc, const uint8_t *d)
++{
++    static const bool on = [] { const char *e = std::getenv("PS2X_VU1_MTXLOG"); return e && e[0] == '1'; }();
++    if (!on)
++        return;
++    struct E { uint32_t pc, h0, h1, n; };
++    static thread_local std::vector<E> cur;
++    static thread_local uint64_t curVs = ~0ull;
++    const uint64_t vs = ps2x_vu1async::tlsJobVs;
++    if (vs != curVs)
++    {
++        if (curVs != ~0ull && !cur.empty())
++        {
++            std::string l;
++            char b[48];
++            for (const E &e : cur) { std::snprintf(b, sizeof(b), " %x:%08x:%08x:%u", e.pc, e.h0, e.h1, e.n); l += b; }
++            const long long ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++            std::fprintf(stderr, "[mtx] vs %llu t %lld%s\n", (unsigned long long)curVs, ms, l.c_str());
++        }
++        cur.clear();
++        curVs = vs;
++    }
++    for (E &e : cur)
++        if (e.pc == pc) { ++e.n; return; }
++    auto h = [&](int r0) { uint32_t x = 2166136261u; for (int i = r0 * 16; i < (r0 + 16) * 16; ++i) x = (x ^ d[i]) * 16777619u; return x; };
++    cur.push_back({pc, h(0), h(16), 1u});
++}
++
++void ps2xDbgKickDump()
++{
++    static const char *dir = std::getenv("PS2X_VU1_KICKDUMP");
++    static int s_n = 0;
++    if (!dir || s_n >= 3) return;
++    ++s_n;
++    std::lock_guard<std::mutex> lk(ps2x_vu1async::g_dkM);
++    for (uint64_t i = 0; i < 40 && i < ps2x_vu1async::g_dkN; ++i)
++    {
++        const auto &k = ps2x_vu1async::g_dk[(ps2x_vu1async::g_dkN - 1 - i) % 40];
++        char p[600]; std::snprintf(p, sizeof p, "%s/d%d_%llu_%llu_%zu.bin", dir, s_n, (unsigned long long)k.vs, (unsigned long long)k.ms, k.d.size());
++        if (FILE *f = std::fopen(p, "wb")) { std::fwrite(k.d.data(), 1, k.d.size(), f); std::fclose(f); }
++    }
++    std::fprintf(stderr, "[kj] dump %d written\n", s_n);
++}
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 index f19e281f18c51e5e328b265ac10996e5391122cc..11dd8f59b5d7eb99bdb5de79bc1debf4621a37e1 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp

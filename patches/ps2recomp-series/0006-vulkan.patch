@@ -1,5 +1,5 @@
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
-index 589d76850a7e3c9b99eea17d66ba0a8cad7d3f24..5802d975f23503624da6772fb082a6c6c4cd0754 100644
+index 589d76850a7e3c9b99eea17d66ba0a8cad7d3f24..52366a678c788357ca8b9fad751d9beb3cb1bb3f 100644
 --- a/ps2xRuntime/CMakeLists.txt
 +++ b/ps2xRuntime/CMakeLists.txt
 @@ -383,12 +383,14 @@ add_library(ps2_runtime STATIC
@@ -17,7 +17,7 @@ index 589d76850a7e3c9b99eea17d66ba0a8cad7d3f24..5802d975f23503624da6772fb082a6c6
      src/lib/ps2_vif1_interpreter.cpp
      src/lib/vu/ps2_vu1_core.cpp
      src/lib/vu/ps2_vu1_upper.cpp
-@@ -507,6 +509,41 @@ target_include_directories(ps2_runtime PUBLIC
+@@ -507,6 +509,42 @@ target_include_directories(ps2_runtime PUBLIC
  )
  
  target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
@@ -34,6 +34,7 @@ index 589d76850a7e3c9b99eea17d66ba0a8cad7d3f24..5802d975f23503624da6772fb082a6c6
 +        file(MAKE_DIRECTORY ${_vk_spv_dir})
 +        foreach(_sh IN ITEMS "gs_vk_swizzle.comp|kGsVkSwizzleSpv|gs_vk_swizzle.spv.h"
 +                              "gs_vk_draw.vert|kGsVkDrawVertSpv|gs_vk_draw_vert.spv.h"
++                              "gs_vk_draw_rd.vert|kGsVkDrawRdVertSpv|gs_vk_draw_rd_vert.spv.h"
 +                              "gs_vk_draw.frag|kGsVkDrawFragSpv|gs_vk_draw_frag.spv.h"
 +                              "gs_vk_fxaa.comp|kGsVkFxaaSpv|gs_vk_fxaa.spv.h")
 +            string(REPLACE "|" ";" _shl "${_sh}")
@@ -415,10 +416,10 @@ index 0000000000000000000000000000000000000000..42fa046e8150a270837769e6eaa68566
 +}
 diff --git a/ps2xRuntime/src/lib/gs/gs_vk_backend.cpp b/ps2xRuntime/src/lib/gs/gs_vk_backend.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..7cdd03a6fc2b78d7a063019d42dd8746332c6106
+index 0000000000000000000000000000000000000000..75b79a8e4e5e9a2ff125d44b82000af195755cb5
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_vk_backend.cpp
-@@ -0,0 +1,656 @@
+@@ -0,0 +1,675 @@
 +// Vulkan GS backend, Phase 3 skeleton (PS2X_GS_BACKEND=vulkan; default renderer stays GL/CPU).
 +//
 +// Stage 0 (this file): instance (+ VK_LAYER_KHRONOS_validation and a debug messenger when PS2X_VK_VALIDATE=1),
@@ -447,17 +448,36 @@ index 0000000000000000000000000000000000000000..7cdd03a6fc2b78d7a063019d42dd8746
 +#include <filesystem> // vk21: menu font asset lookup (gs_vk_font.inl)
 +#include <fstream>
 +
++// PS2X_RD=1 (opt-in): camera-only re-render of in-between frames (gs_vk_render.inl). The renderer publishes
++// [t0, t1, t2, real] RGBA images per game frame here (pointers into a mapped readback buffer that the host releases
++// through `released`); the host presenter (ps2_runtime.cpp) shows them in turn.
++struct Ps2xRdFrames { std::mutex m; uint64_t seq = 0; uint32_t w = 0, h = 0; int moved = 0; int idx = -1; bool taken = true; double t = 0;
++                      const uint8_t *img[4] = {}; std::atomic<uint32_t> released{0}; };
++Ps2xRdFrames g_ps2xRd;
++// PS2X_RD camera stamps: the look-at hook stores every committed camera by sequence number; the EE stamps each
++// GIF/VIF1 kick with the sequence current at kick time (g_ps2xRdStamp, carried per draw batch in tag bits 19..30)
++struct Ps2xRdCamRec { std::atomic<uint64_t> seq{0}; float c[6] = {}; };
++Ps2xRdCamRec g_ps2xRdCams[256];
++std::atomic<uint64_t> g_ps2xRdStamp{0};
++std::atomic<bool> g_ps2xRdStampOn{false};
++float g_ps2xRdFx = 0.0f, g_ps2xRdFy = 0.0f; // main camera projection in pixels (set by the game override)
++struct Ps2xSmoothCam { float ex, ey, ez, ax, ay, az; };
++extern Ps2xSmoothCam g_ps2xSmoothCurr;
++extern std::atomic<uint64_t> g_ps2xSmoothSeq;
++
 +#if defined(PS2X_HAVE_VULKAN) && PS2X_HAVE_VULKAN
 +#include <vulkan/vulkan.h>
 +#include "runtime/gs/gs_cpu_backend.h"
 +#if defined(PS2X_HAVE_VK_SHADERS)
 +#include "gs_vk_swizzle.spv.h"
 +#include "gs_vk_draw_vert.spv.h"
++#include "gs_vk_draw_rd_vert.spv.h"
 +#include "gs_vk_draw_frag.spv.h"
 +#include "gs_vk_fxaa.spv.h"
 +#endif
 +
 +void ps2xPresTakeSpare(std::vector<uint8_t> &v); // vk20, gs_frontend.cpp
++void ps2xDbgKickDump(); // debug, defined in ps2_vu1_async.inl (PS2X_VU1_KICKDUMP)
 +extern std::atomic<uint64_t> g_ps2xVsyncTick;
 +namespace
 +{
@@ -1399,10 +1419,10 @@ index 0000000000000000000000000000000000000000..4f0f41808c086852a54442839fe68f93
 +    }
 diff --git a/ps2xRuntime/src/lib/gs/gs_vk_render.inl b/ps2xRuntime/src/lib/gs/gs_vk_render.inl
 new file mode 100644
-index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe429caa5cd
+index 0000000000000000000000000000000000000000..c9af68d34f5f0be1b0554053b2f6f9f7dd24606c
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_vk_render.inl
-@@ -0,0 +1,2025 @@
+@@ -0,0 +1,3000 @@
 +// Vulkan GS renderer (Phase 3 steps 3-6). Textually #included INSIDE class VkVramMirror (gs_vk_vram.inl) so it
 +// shares the VRAM buffer, LUTs, descriptor set, command buffer and mutex: uploads (compute) and draws (graphics)
 +// are recorded into one command stream in GS event order.
@@ -1464,7 +1484,7 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +        if (const char *e = std::getenv("PS2X_VK_ZSHARE"); e && e[0] == '1') m_zshare = true;
 +        if (const char *e = std::getenv("PS2X_VK_TRACE")) m_traceFrame = std::strtoull(e, nullptr, 10);
 +        if (const char *e = std::getenv("PS2X_VK_ZFIX"); e && e[0] == '0') m_zfixOff = true;
-+        if (!buffer(kRing, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_ring, m_ringMem, &m_ringMap) ||
++        if (!buffer(kRing, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | (rdEnvOn() ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0u), VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_ring, m_ringMem, &m_ringMap) ||
 +            !presBuf(0) || !presBuf(1))
 +            return false;
 +        m_pres = m_presB[0]; m_presMem = m_presMemB[0]; m_presMap = m_presMapB[0];
@@ -1478,14 +1498,30 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +            vkCreateShaderModule(m_dev, &sm, nullptr, &m);
 +            return m;
 +        };
-+        m_vs = mod(kGsVkDrawVertSpv, sizeof(kGsVkDrawVertSpv));
++        m_rdOn = rdEnvOn();
++        if (m_rdOn)
++        {
++            VkPhysicalDeviceProperties pp;
++            vkGetPhysicalDeviceProperties(m_phys, &pp);
++            if (pp.limits.maxPushConstantsSize < 128u + sizeof(RdPush)) { m_rdOn = false; std::fprintf(stderr, "[rd] push constants too small: PS2X_RD off\n"); }
++        }
++        m_vs = m_rdOn ? mod(kGsVkDrawRdVertSpv, sizeof(kGsVkDrawRdVertSpv)) : mod(kGsVkDrawVertSpv, sizeof(kGsVkDrawVertSpv));
++        if (m_rdOn) rdInitEnv();
++        if (m_rdOn)
++        {   // PS2X_RD object history: this / the previous game frame's matchable vertices (device local)
++            for (int i = 0; i < 2 && m_rdObj; ++i)
++                if (!buffer(kRdPrev, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, m_rdPB[i], m_rdPBM[i], nullptr))
++                { m_rdObj = false; std::fprintf(stderr, "[rd] object history buffer allocation failed: camera-only\n"); }
++            if (m_rdStamp) ::g_ps2xRdStampOn.store(true, std::memory_order_relaxed);
++        }
 +        m_fs = mod(kGsVkDrawFragSpv, sizeof(kGsVkDrawFragSpv));
 +        VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};
 +        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
 +        pl.setLayoutCount = 1;
 +        pl.pSetLayouts = &m_dsl;
-+        pl.pushConstantRangeCount = 1;
-+        pl.pPushConstantRanges = &pr;
++        const VkPushConstantRange prs[2] = {pr, {VK_SHADER_STAGE_VERTEX_BIT, 128u, static_cast<uint32_t>(sizeof(RdPush))}}; // PS2X_RD: + delta
++        pl.pushConstantRangeCount = m_rdOn ? 2u : 1u;
++        pl.pPushConstantRanges = m_rdOn ? prs : &pr;
 +        VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
 +        if (!m_vs || !m_fs || vkCreatePipelineLayout(m_dev, &pl, nullptr, &m_gpl) != VK_SUCCESS ||
 +            vkCreatePipelineCache(m_dev, &pci, nullptr, &m_pcache) != VK_SUCCESS)
@@ -1551,7 +1587,7 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +        const uint32_t bytes = t.w * rows * 4u, alloc = (bytes + 255u) & ~255u;
 +        if (alloc > stageCap()) return;
 +        endRenderingLocked();
-+        if (m_stageUsed + alloc > stageHi()) { if (m_begun) submitWait(); m_stageUsed = stageLo(); }
++        if (m_stageUsed + alloc > stageHi()) { if (m_begun) (m_swWhy = 9, submitWait()); m_stageUsed = stageLo(); }
 +        ensureCompute();
 +        VkBufferImageCopy cp{};
 +        cp.bufferOffset = m_stageUsed;
@@ -1608,7 +1644,7 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +            std::fprintf(stderr, "[savestate] seedLocked key=%llx psm=%u ok=1 rows=%u y0=%u w=%u alloc=%u scale=%u\n",
 +                         (unsigned long long)key, psm, rows, y0, t.w, alloc, m_scale);
 +        endRenderingLocked();
-+        if (m_stageUsed + alloc > stageHi()) { if (m_begun) submitWait(); m_stageUsed = stageLo(); }
++        if (m_stageUsed + alloc > stageHi()) { if (m_begun) (m_swWhy = 10, submitWait()); m_stageUsed = stageLo(); }
 +        ensureCompute();
 +        PC pc{};
 +        pc.ioBitBase = static_cast<uint32_t>(m_stageUsed / 4u);
@@ -1766,7 +1802,7 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +        cp.bufferRowLength = t.w;
 +        vkCmdCopyImageToBuffer(m_cmd, t.img, VK_IMAGE_LAYOUT_GENERAL, m_rb, 1, &cp);
 +        barrier(true);
-+        submitWait();
++        (m_swWhy = 11, submitWait());
 +        m_stageUsed = stageLo();
 +        const uint32_t *mv = static_cast<const uint32_t *>(m_rbMap);
 +        const uint8_t *im = static_cast<const uint8_t *>(m_rbMap) + kVram;
@@ -2287,7 +2323,7 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +        if (m_txActive && m_txBytes.size() > m_txFlushedBytes) { endRenderingLocked(); flushTxLocked(false); }
 +        writeBackRangeLocked(static_cast<uint64_t>(t.cbp) * 256u, static_cast<uint64_t>(t.cbp) * 256u + 1024u);
 +        endRenderingLocked();
-+        if (m_clutPending + 2u >= kClutSlots) submitWait();
++        if (m_clutPending + 2u >= kClutSlots) (m_swWhy = 12, submitWait());
 +        ensureCompute();
 +        const uint32_t prev = m_clutSlot, cur = (m_clutSlot + 1u) % kClutSlots;
 +        VkBufferCopy cp{kVram + prev * 2048u, kVram + cur * 2048u, 2048u};
@@ -2327,7 +2363,7 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +        ii.format = fmt;
 +        ii.extent = {w * m_scale, kRows * m_scale, 1}; // PS2X_VK_SCALE: images at N x the GS size
 +        ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-+        ii.usage = depth ? (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
++        ii.usage = depth ? (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (m_rdOn ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u))
 +                         : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
 +        if (vkCreateImage(m_dev, &ii, nullptr, &t.img) != VK_SUCCESS) return nullptr;
 +        VkMemoryRequirements mr;
@@ -2398,8 +2434,10 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +        VkVertexInputBindingDescription vb{0, kFloats * 4u, VK_VERTEX_INPUT_RATE_VERTEX};
 +        VkVertexInputAttributeDescription va[4] = {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16}, {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32}, {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 48}};
 +        VkPipelineVertexInputStateCreateInfo vis{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-+        vis.vertexBindingDescriptionCount = 1; vis.pVertexBindingDescriptions = &vb;
-+        vis.vertexAttributeDescriptionCount = 4; vis.pVertexAttributeDescriptions = va;
++        const VkVertexInputBindingDescription vbs[3] = {vb, {1, kFloats * 4u, VK_VERTEX_INPUT_RATE_VERTEX}, {2, kFloats * 4u, VK_VERTEX_INPUT_RATE_VERTEX}};
++        const VkVertexInputAttributeDescription vas[7] = {va[0], va[1], va[2], va[3], {5, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0}, {6, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 32}, {7, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 32}};
++        vis.vertexBindingDescriptionCount = m_rdOn ? 3u : 1u; vis.pVertexBindingDescriptions = m_rdOn ? vbs : &vb;
++        vis.vertexAttributeDescriptionCount = m_rdOn ? 7u : 4u; vis.pVertexAttributeDescriptions = m_rdOn ? vas : va;
 +        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
 +        ia.topology = topo == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : topo == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 +        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -2479,6 +2517,7 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +        vkCmdEndRendering(m_cmd);
 +        m_rendering = false;
 +        barrier();
++        if (m_rdRec) { m_rdRec = false; const auto rt0 = std::chrono::steady_clock::now(); rdReplayLocked(); m_rdRepMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rt0).count(); } // PS2X_RD: the same pass at the in-between cameras
 +    }
 +
 +    static bool s_vkNearest() { static const bool v = std::getenv("PS2X_VK_NEAREST") != nullptr; return v; } // debug: no bilinear
@@ -2491,6 +2530,12 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +        const uint32_t need = cls == 0 ? 1u : (cls == 1 || cls == 3) ? 2u : 3u;
 +        if (b.vertsPerPrim < need || b.primCount == 0) { ++m_rs.skipped; return; }
 +        if (m_kickEvery && ++m_kickBatches >= m_kickEvery) kickLocked();
++        if (m_l2hTrack)
++        {   // identity (not pose) of what is drawn into each small target, for the async GS -> host cache key
++            uint64_t &h = m_l2hSig[c.frame.fbp];
++            h = (h ^ (static_cast<uint64_t>(c.tex0.tbp0) | (static_cast<uint64_t>(c.tex0.cbp) << 14) | (static_cast<uint64_t>(c.tex0.psm) << 28) |
++                      (static_cast<uint64_t>(b.primCount) << 34) | (static_cast<uint64_t>(b.tag & 0x7FFFFu) << 45))) * 0x9E3779B97F4A7C15ull + 1u;
++        }
 +        if (m_txActive && m_txBytes.size() > m_txFlushedBytes)
 +        {
 +            endRenderingLocked();
@@ -2605,7 +2650,8 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +        static const bool s_zoffOld = [] { const char *e = std::getenv("PS2X_VK_ZOFF"); return e && e[0] == '0'; }();
 +        if (zOff != cOff && !s_zoffOld) { zkey = zraw; zOff = cOff; }
 +        static const bool s_skyLog = std::getenv("PS2X_VK_SKYLOG") != nullptr; // debug: log the sky batch (217 tris, TEST 0x50002)
-+        const bool skyB = (s_skyLog || std::getenv("PS2X_VK_PROBESKY")) && b.primCount == 217 && c.test == 0x50002ull;
++        static const bool s_probeSky = std::getenv("PS2X_VK_PROBESKY") != nullptr; // cached: this runs per batch
++        const bool skyB = (s_skyLog || s_probeSky) && b.primCount == 217 && c.test == 0x50002ull;
 +        static const bool skyB0 = std::getenv("PS2X_VK_PROBESKY") != nullptr;
 +        if (skyB && s_skyLog)
 +        {
@@ -2662,7 +2708,7 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +        if (m_ringUsed + bytes > ringHi())
 +        {
 +            endRenderingLocked();
-+            submitWait();
++            (m_swWhy = 13, submitWait());
 +            m_ringUsed = ringLo();
 +            m_stageUsed = stageLo();
 +            if (bytes > ringHi() - ringLo()) { ++m_rs.skipped; return; }
@@ -2922,13 +2968,19 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +                vkCmdCopyImage(m_cmd, rt.img, VK_IMAGE_LAYOUT_GENERAL, m_rttImg, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
 +                barrier();
 +                ++m_rs.rtt;
++                if (m_rdOn && m_rdMainKey && rkey == m_rdMainKey)
++                {   // PS2X_RD: a pass reading the main target (itself: shadow passes read their shadow; else: frame boundary)
++                    if (ckey == m_rdMainKey) { m_rdRttPend = true; m_rdPendRow = rowOff; m_rdPendCW = rttCW; m_rdPendCH = rttCH; }
++                    else { m_rdSnapDst = c.frame.fbp | (c.frame.fbw << 16) | (c.tex0.tbp0 << 0) * 0u; m_rdSnapTex = c.tex0.tbp0 | (c.tex0.tbw << 16); m_rdSnapBB = (static_cast<uint32_t>(b.bbox[1]) & 0xFFFFu) | (static_cast<uint32_t>(b.bbox[3]) << 16); m_rdSnapV = (static_cast<uint32_t>(vmin) & 0xFFFFu) | (static_cast<uint32_t>(vmax) << 16); rdSnapshotLocked(rt, rowOff, rttCW, rttCH); }
++                }
 +                if (m_traceFrame && m_rFrames + 1 >= m_traceFrame && m_rFrames + 1 < m_traceFrame + 8)
 +                    std::fprintf(stderr, "[gs:vk:rtt] f%llu tex %x/%u from target %05llx row %u %ux%u\n", (unsigned long long)(m_rFrames + 1), c.tex0.tbp0, c.tex0.tbw, (unsigned long long)rkey, rowOff, rttCW, rttCH);
 +            }
 +        }
 +        if (st.prim.tme && c.tex0.tbp0 == 0x2bc0u)
 +        {
-+            if (std::getenv("PS2X_VK_DUMP2BC0") && m_rFrames >= 200)
++            static const bool s_dump2bc0 = std::getenv("PS2X_VK_DUMP2BC0") != nullptr;
++            if (s_dump2bc0 && m_rFrames >= 200)
 +            {
 +                float zmin = 1e30f, zmax = -1e30f, xmin = 1e30f, xmax = -1e30f, ymin = 1e30f, ymax = -1e30f;
 +                for (size_t i = 0; i < nverts; ++i)
@@ -2955,10 +3007,17 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +                             (unsigned long long)(m_rFrames + 1), (unsigned long long)ckey, (unsigned)b.primCount, nverts,
 +                             c.tex0.tbp0, (unsigned)type, (unsigned)st.prim.tme, (unsigned)st.prim.abe, (unsigned long long)ct->draws);
 +        }
++        if (m_rdOn && !m_rdMainKey && cls == 2 && !st.prim.fst && ((c.test >> 16) & 1u) && ((c.test >> 17) & 3u) >= 2u && W == 640u &&
++            c.frame.psm == GS_PSM_CT32 && !(b.flags & kGSBatchHud))
++        {
++            m_rdMainKey = ckey;
++            std::fprintf(stderr, "[rd] main 3D target %05llx (fbp %x)\n", (unsigned long long)ckey, c.frame.fbp);
++        }
 +        if (!m_rendering || m_curC != ckey || m_curZ != zkey || m_curOff != off)
 +        {
 +            endRenderingLocked();
 +            ensureBegun();
++            if (m_rdOn) { m_rdTag = b.tag; rdPassPreLocked(ckey, ct, zt, W, off); }
 +            VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
 +            ca.imageView = ct->view; ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL; ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 +            VkRenderingAttachmentInfo za = ca;
@@ -2980,10 +3039,11 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +                extern int g_vkWideLines;
 +                const float want = (g_vkWideLines && m_scale > 1u) ? std::min(static_cast<float>(m_scale), g_vkMaxLineWidth) : 1.0f;
 +                vkCmdSetLineWidth(m_cmd, want);
++                m_rdLineW = want;
 +            }
-+            VkDeviceSize zero = 0;
-+            vkCmdBindVertexBuffers(m_cmd, 0, 1, &m_ring, &zero);
++            { const VkBuffer vbs2[3] = {m_ring, m_ring, m_ring}; const VkDeviceSize zs[3] = {0, 0, 0}; vkCmdBindVertexBuffers(m_cmd, 0, m_rdOn ? 3u : 1u, vbs2, zs); }
 +            vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_gpl, 0, 1, &m_set, 0, nullptr);
++            if (m_rdOn) rdZeroPushLocked();
 +            m_curW = W;
 +        }
 +        // pipeline key
@@ -3105,8 +3165,61 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +            static int s_fl = 0;
 +            if (s_fl < 4) { ++s_fl; std::fprintf(stderr, "[gs:vk:font] batch fb %x tex %x cbp %x: %u glyph triangles vector, %llu unmapped so far\n", c.frame.fbp, c.tex0.tbp0, c.tex0.cbp, fontN, (unsigned long long)m_fontMiss); }
 +        }
++        // PS2X_RD: re-project 3D (perspective STQ, or depth-tested) lines/triangles and depth-tested sprites (particles);
++        // keep 2D (HUD flag, ZTST=ALWAYS sprites/fst triangles, q = 1 overlays) where the game drew it
++        const bool rdPersp = nverts && !st.prim.fst && std::fabs(verts[0].q - 1.0f) > 1e-6f;
++        const bool rdZt = zte && ztst >= 2u;
++        // a full-frame ZTST=ALWAYS sprite that writes Z after re-projected 3D is a depth clear for overlays drawn with
++        // their own camera (3D HUD items: potion, ammo): nothing after it in this frame is re-projected
++        if (m_rdRec && m_rdFrameRepro && cls == 3 && zte && ztst == 1u && !c.zbuf.zmask &&
++            b.bbox[2] - b.bbox[0] >= 576 && b.bbox[3] - b.bbox[1] >= 400)
++            m_rdOverlay = true;
++        const uint8_t rdMode = (m_rdRec && !m_rdOverlay && !(b.flags & kGSBatchHud) &&
++                                (((cls == 1 || cls == 2) && (rdPersp || (rdZt && !st.prim.fst))) || (cls == 3 && rdZt))) ? 1u : 0u;
++        if (rdMode) m_rdFrameRepro = true;
++        if (rdMode && rdPersp && m_rdKS.size() < 256u)
++        {   // depth scale of this frame's projection: GS z = K q on perspective batches (island ~33k, at sea ~80k)
++            for (size_t i = 0; i < nverts && i < 4u; ++i)
++                if (verts[i].q > 1e-4f && verts[i].z > 1.0) m_rdKS.push_back(static_cast<float>(verts[i].z / verts[i].q));
++        }
++        if (rdMode && m_rdRec && !m_rdCamDone && ((b.tag >> 30) & 1u))
++        {   // newest camera stamp among the frame's 3D batches (11-bit sequence, wrap-safe compare)
++            const uint32_t st = (b.tag >> 19) & 0x7FFu;
++            if (!m_rdStN) m_rdStMin = m_rdStMax = st;
++            else { if (((st - m_rdStMax) & 0x7FFu) < 0x400u) m_rdStMax = st; if (((m_rdStMin - st) & 0x7FFu) < 0x400u) m_rdStMin = st; }
++            ++m_rdStN;
++        }
++        {   // debug: PS2X_RD_OPLOG=<frame> lists the main-pass batches of that frame with their re-projection mode
++            static const uint64_t s_ol = std::getenv("PS2X_RD_OPLOG") ? std::strtoull(std::getenv("PS2X_RD_OPLOG"), nullptr, 10) : 0;
++            if (s_ol && m_rdRec && m_rFrames + 1 == s_ol)
++                std::fprintf(stderr, "[rd:op] mode %u cls %u n %u tme %u fst %u zte %u ztst %u zmsk %u abe %u alpha %llx hud %u tex %x q0 %.4g z0 %.0f bbox %d,%d-%d,%d\n",
++                             (unsigned)rdMode, cls, (unsigned)b.primCount, (unsigned)st.prim.tme, (unsigned)st.prim.fst, zte ? 1u : 0u, ztst, (unsigned)c.zbuf.zmask, abe ? 1u : 0u,
++                             (unsigned long long)c.alpha, (b.flags & kGSBatchHud) ? 1u : 0u, c.tex0.tbp0, nverts ? verts[0].q : 0.0f, nverts ? (double)verts[0].z : 0.0,
++                             b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3]);
++        }
 +        vkCmdPushConstants(m_cmd, m_gpl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, pc);
 +        vkCmdDraw(m_cmd, outVerts, 1, first, 0);
++        // PS2X_RD objects: a re-projected triangle batch matched with the previous frame's (same pipe, texture,
++        // vertex count, order, nearby bbox) interpolates its vertices in view space; unmatched ones are camera-only
++        m_rdLastKind = 0;
++        const uint32_t rdPrev = (m_rdRec && rdMode && cls == 2) ? rdMatchLocked(pipe, c.tex0.tbp0, c.tex0.cbp, outVerts, first, b.bbox, verts, nverts) : kRdNone;
++        if (m_rdRec)
++        {   // pairing key: a q = 1 layer drawn over the same mesh as a perspective layer takes that layer's depth
++            uint64_t pk = outVerts;
++            const int32_t *bq = b.bbox;
++            pk = pk * 0x9E3779B97F4A7C15ull ^ (static_cast<uint64_t>(static_cast<uint32_t>(bq[0])) << 32 | static_cast<uint32_t>(bq[1]));
++            pk = pk * 0x9E3779B97F4A7C15ull ^ (static_cast<uint64_t>(static_cast<uint32_t>(bq[2])) << 32 | static_cast<uint32_t>(bq[3]));
++            if (nverts)
++            {
++                const GSVertex &v0 = verts[0], &v1 = verts[nverts / 2];
++                float f[4] = {v0.x, v0.y, v1.x, v1.y}; uint32_t u[4]; std::memcpy(u, f, sizeof(u));
++                pk = pk * 0x9E3779B97F4A7C15ull ^ (static_cast<uint64_t>(u[0]) << 32 | u[1]);
++                pk = pk * 0x9E3779B97F4A7C15ull ^ (static_cast<uint64_t>(u[2]) << 32 | u[3]);
++                pk = pk * 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(v0.z);
++            }
++            m_rdPk = pk; m_rdPkPersp = rdPersp && cls == 2;
++        }
++        if (m_rdRec) rdRecordLocked(pipe, fix, sc, pc, outVerts, first, rdMode, ofx, ofy, rdPrev);
 +        {   // AFAIL second pass (GL uAtInv): first pass discards fails; here inverted ATE writes them with the right masks
 +            static const bool s_noAfail = std::getenv("PS2X_VK_NOAFAIL") != nullptr;
 +            const uint32_t afail = (test >> 12) & 3u;
@@ -3127,6 +3240,7 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +                        pc[2] = flags | 1048576u;
 +                        vkCmdPushConstants(m_cmd, m_gpl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, pc);
 +                        vkCmdDraw(m_cmd, outVerts, 1, first, 0);
++                        if (m_rdRec) rdRecordLocked(pipeF, fix, sc, pc, outVerts, first, rdMode, ofx, ofy, rdPrev);
 +                    }
 +                }
 +            }
@@ -3141,6 +3255,7 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +                pc[2] = flags | 262144u;
 +                vkCmdPushConstants(m_cmd, m_gpl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, pc);
 +                vkCmdDraw(m_cmd, outVerts, 1, first, 0);
++                if (m_rdRec) rdRecordLocked(pipeA, fix, sc, pc, outVerts, first, rdMode, ofx, ofy, rdPrev);
 +            }
 +        }
 +        { static const bool s_probe = std::getenv("PS2X_VK_PROBE") != nullptr; static const unsigned long long s_probeN = std::getenv("PS2X_VK_PROBEN") ? std::strtoull(std::getenv("PS2X_VK_PROBEN"), nullptr, 10) : 8ull; if (s_probe && m_traceFrame && m_rFrames + 1 >= m_traceFrame && m_rFrames + 1 < m_traceFrame + s_probeN && (!skyB0 || skyB)) probeLocked(ckey, (uint32_t)b.primCount, c.test); }
@@ -3323,6 +3438,886 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +    bool m_presRecent = std::getenv("PS2X_VK_PRESRECENT") != nullptr; // old rule: exact display key only if drawn in the last 2 presents
 +    uint64_t m_curC = ~0ull, m_curZ = ~0ull, m_rFrames = 0;
 +    size_t m_ringUsed = 0;
++    // ---- PS2X_RD=1 (opt-in, default off): camera-only re-render of in-between frames ----
++    // Every render pass into the main 3D target (detected: 640-wide CT32 with depth-tested perspective triangles) is
++    // recorded as draw ops (pipeline, blend fix, scissor, push constants, ring vertices) and replayed right after the
++    // real pass into three shadow colour/depth targets, with the RD vertex shader re-projecting the 3D triangles to the
++    // camera at t = 0.25/0.5/0.75 between the previous and the current game frame. VRAM, CLUT and the RTT copy are
++    // exactly what the real draws saw (uploads end the pass first). At the frame boundary (the main target sampled into
++    // another target: the display blit) the visible region of the real target and the shadows is copied to a host
++    // buffer; endFrame publishes the four images to the host presenter (g_ps2xRd).
++    //   PS2X_RD_TS=a,b,c in-between times (default 0.25,0.5,0.75)   PS2X_RD_CAMLAG=n camera history lag (default 1)
++    //   PS2X_RD_FX / PS2X_RD_FY / PS2X_RD_K projection override     PS2X_RD_SIGN=sx,sy view-axis signs (default 1,1)
++    //   PS2X_RD_LOG=0 mutes the 5 s stats
++    struct RdOp { VkPipeline pipe; float fix; VkRect2D sc; uint32_t pc[32]; uint32_t n, first; uint8_t mode; float ofx, ofy; uint32_t prev; uint64_t pk = 0; bool persp = false; uint32_t pair = 0xFFFFFFFFu; uint8_t kind = 0; int32_t bb[4]{}; float dx = 0, dy = 0; bool follow = false; float fdx = 0, fdy = 0; };
++    struct RdPush { float rd0[4]; float rd1[4]; float r[12]; float rp[12]; }; // rd1.w = t, rp = previous view -> this view
++    static constexpr uint32_t kRdNone = 0xFFFFFFFFu;
++    static constexpr uint32_t kRdPrev = 24u << 20; // object history per frame (bytes)
++    struct RdObj { uint64_t key; uint32_t off, n, nv; int32_t bb[4]; float sx[16], sy[16]; uint32_t xy = 0; };
++    std::vector<RdObj> m_rdObjCur, m_rdObjPrev; std::unordered_map<uint64_t, uint32_t> m_rdPairMap; std::vector<uint8_t> m_rdPrevUsed; bool m_rdScreen = true, m_rdFollow = true; uint8_t m_rdLastKind = 0; int32_t m_rdLastBB[4]{}; float m_rdLastDx = 0, m_rdLastDy = 0; uint64_t m_rdNFollow = 0; uint64_t m_rdDbgF = 0;
++    std::unordered_map<uint64_t, std::vector<uint32_t>> m_rdObjIdx;
++    std::unordered_map<uint64_t, uint32_t> m_rdObjCnt;
++    std::vector<VkBufferCopy> m_rdObjCopy;
++    VkBuffer m_rdPB[2] = {}; VkDeviceMemory m_rdPBM[2] = {};
++    int m_rdPar = 0; uint32_t m_rdPBUsed = 0; bool m_rdObj = true, m_rdStamp = true, m_rdPrevRec = false, m_rdHavePrev = false, m_rdObjOk = false;
++    uint32_t m_rdTag = 0, m_rdOpenTag = 0; int m_rdCamOfs = 0; bool m_rdCamDone = true, m_rdPrevMoving = false; uint64_t m_rdNMid = 0; uint32_t m_rdStMin = 0, m_rdStMax = 0, m_rdStN = 0;
++    std::array<float, 6> m_rdPrevCam{}; uint64_t m_rdPrevSeq = 0;
++    float m_rdDP[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
++    float m_rdMaxMove = 64.0f; float m_rdCohK = 0.8f, m_rdCohC = 4.0f; uint64_t m_rdPk = 0; bool m_rdPkPersp = false, m_rdPairOn = true; uint64_t m_rdNPair = 0; float m_rdMaxDev = 1.0e9f; std::vector<float> m_rdXYCur, m_rdXYPrev; double m_rdRepMs = 0; std::vector<float> m_rdKS; bool m_rdKEnv = false; uint64_t m_rdNRejMove = 0; uint64_t m_rdNObjB = 0, m_rdNMatch = 0, m_rdNRej = 0, m_rdNStamp = 0, m_rdNStampMiss = 0, m_rdNStill = 0;
++    bool m_rdOverlay = false, m_rdFrameRepro = false; // per game frame: past the overlay depth clear / re-projected 3D seen
++    bool m_rdOn = false, m_rdFrameOpen = false, m_rdRec = false, m_rdMove = false, m_rdRttPend = false, m_rdPassRtt = false;
++    uint64_t m_rdMainKey = 0;
++    RTarget *m_rdCt = nullptr, *m_rdZt = nullptr;
++    uint32_t m_rdW = 0, m_rdOff = 0, m_rdPendRow = 0, m_rdPendCW = 0, m_rdPendCH = 0, m_rdRow = 0, m_rdCW = 0, m_rdCH = 0;
++    float m_rdLineW = 1.0f;
++    std::vector<RdOp> m_rdOps;
++    VkImage m_rdS[3] = {}, m_rdZ[3] = {}; VkDeviceMemory m_rdSM[3] = {}, m_rdZM[3] = {}; VkImageView m_rdSV[3] = {}, m_rdZV[3] = {};
++    uint32_t m_rdSW = 0;
++    // host readback ring: 0 free, 1 written this or the previous interval (GPU), 2 published (the host holds it
++    // until it releases it through g_ps2xRd.released); the host uploads straight from the mapped memory
++    static constexpr int kRdBufs = 5;
++    VkBuffer m_rdBuf[kRdBufs] = {}; VkDeviceMemory m_rdBufM[kRdBufs] = {}; void *m_rdMap[kRdBufs] = {};
++    int m_rdState[kRdBufs] = {}; uint32_t m_rdBW[kRdBufs] = {}, m_rdBH[kRdBufs] = {}; int m_rdBMove[kRdBufs] = {};
++    int m_rdWr = -1, m_rdPrevWr = -1; uint64_t m_rdNNoBuf = 0;
++    size_t m_rdSlot = 0; uint32_t m_rdMaxW = 0, m_rdMaxH = 0;
++    float m_rdT[3] = {0.25f, 0.5f, 0.75f};
++    float m_rdD[3][12] = {};
++    float m_rdFx = 0, m_rdFy = 0, m_rdK = 33260.0f, m_rdSx = 1.0f, m_rdSy = 1.0f;
++    int m_rdN = 3; // PS2X_RD_N: in-between frames per game frame (1..3)
++    int m_rdLag = 1; // measured: the EE commits the next frame's camera before the GS draws this one (sky aligns at lag 1)
++    std::vector<std::array<float, 6>> m_rdHist;
++    uint64_t m_rdNFrames = 0, m_rdNMove = 0, m_rdNOps = 0, m_rdNRepro = 0, m_rdNSnap = 0, m_rdNPub = 0, m_rdNCut = 0;
++    double m_rdT0 = 0;
++
++    static bool rdEnvOn() { static const bool v = [] { const char *e = std::getenv("PS2X_RD"); return e && e[0] == '1'; }(); return v; }
++    void rdInitEnv()
++    {
++        if (const char *e = std::getenv("PS2X_RD_N"); e && e[0]) m_rdN = std::max(1, std::min(3, std::atoi(e)));
++        for (int k = 0; k < m_rdN; ++k) m_rdT[k] = static_cast<float>(k + 1) / static_cast<float>(m_rdN + 1);
++        if (const char *e = std::getenv("PS2X_RD_TS"); e && e[0]) std::sscanf(e, "%f,%f,%f", &m_rdT[0], &m_rdT[1], &m_rdT[2]);
++        if (const char *e = std::getenv("PS2X_RD_CAMLAG"); e && e[0]) m_rdLag = std::max(0, std::min(4, std::atoi(e)));
++        if (const char *e = std::getenv("PS2X_RD_OBJ"); e && e[0] == '0') m_rdObj = false;
++        if (const char *e = std::getenv("PS2X_RD_MAXMOVE"); e && e[0]) m_rdMaxMove = static_cast<float>(std::atof(e));
++        if (const char *e = std::getenv("PS2X_RD_MAXDEV"); e && e[0]) m_rdMaxDev = static_cast<float>(std::atof(e));
++        if (const char *e = std::getenv("PS2X_RD_SCREEN"); e && e[0] == '0') m_rdScreen = false;
++        if (const char *e = std::getenv("PS2X_RD_FOLLOW"); e && e[0] == '0') m_rdFollow = false;
++        if (const char *e = std::getenv("PS2X_RD_COH"); e && e[0]) std::sscanf(e, "%f,%f", &m_rdCohK, &m_rdCohC);
++        if (const char *e = std::getenv("PS2X_RD_PAIR"); e && e[0] == '0') m_rdPairOn = false;
++        if (const char *e = std::getenv("PS2X_RD_STAMP"); e && e[0] == '0') m_rdStamp = false;
++        if (const char *e = std::getenv("PS2X_RD_CAMOFS"); e && e[0]) m_rdCamOfs = std::max(-3, std::min(3, std::atoi(e)));
++        if (const char *e = std::getenv("PS2X_RD_FX"); e && e[0]) m_rdFx = static_cast<float>(std::atof(e));
++        if (const char *e = std::getenv("PS2X_RD_FY"); e && e[0]) m_rdFy = static_cast<float>(std::atof(e));
++        if (const char *e = std::getenv("PS2X_RD_K"); e && e[0]) { m_rdK = static_cast<float>(std::atof(e)); m_rdKEnv = true; }
++        if (const char *e = std::getenv("PS2X_RD_SIGN"); e && e[0]) std::sscanf(e, "%f,%f", &m_rdSx, &m_rdSy);
++        std::fprintf(stderr, "[rd] PS2X_RD on: camera-only re-render, %d in-between(s) t=%.3f,%.3f,%.3f lag=%d K=%.0f sign=%g,%g%s\n",
++                     m_rdN, m_rdT[0], m_rdT[1], m_rdT[2], m_rdLag, m_rdK, m_rdSx, m_rdSy, m_rdFx ? " (fx/fy from env)" : "");
++    }
++    bool rdImage(uint32_t w, uint32_t h, bool depth, VkImage &img, VkDeviceMemory &mem, VkImageView &view)
++    {
++        const VkFormat fmt = depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
++        VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++        ii.imageType = VK_IMAGE_TYPE_2D; ii.format = fmt; ii.extent = {w, h, 1};
++        ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
++        ii.usage = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
++                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        if (vkCreateImage(m_dev, &ii, nullptr, &img) != VK_SUCCESS) return false;
++        VkMemoryRequirements mr; vkGetImageMemoryRequirements(m_dev, img, &mr);
++        VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(m_phys, &mp);
++        uint32_t idx = UINT32_MAX;
++        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
++            if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { idx = i; break; }
++        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++        ai.allocationSize = mr.size; ai.memoryTypeIndex = idx;
++        if (idx == UINT32_MAX || vkAllocateMemory(m_dev, &ai, nullptr, &mem) != VK_SUCCESS) return false;
++        vkBindImageMemory(m_dev, img, mem, 0);
++        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++        vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt;
++        vi.subresourceRange = {static_cast<VkImageAspectFlags>(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, 1};
++        if (vkCreateImageView(m_dev, &vi, nullptr, &view) != VK_SUCCESS) return false;
++        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        b.image = img; b.subresourceRange = vi.subresourceRange;
++        vkCmdPipelineBarrier(m_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
++        return true;
++    }
++    // Shadow targets for a main target of width w (GS pixels); host buffers for the 4 published images.
++    // PS2X_RD_BASEPREV (default on, =0 off): the shadows start from the last real image instead of the main target's
++    // content at the frame's first pass (an earlier render-to-texture pass such as the sea reflection). Pixels the
++    // replay does not cover (the screen edge uncovered by a turning in-between camera) then show the previous frame,
++    // which is what an in-between near t=0 should show, not a striped wedge.
++    static bool rdBasePrev() { static const bool v = [] { const char *e = std::getenv("PS2X_RD_BASEPREV"); return !(e && *e == '0'); }(); return v; }
++    VkImage m_rdP = VK_NULL_HANDLE; VkDeviceMemory m_rdPM = VK_NULL_HANDLE; VkImageView m_rdPV = VK_NULL_HANDLE; bool m_rdPHave = false; uint32_t m_rdPRow = 0, m_rdPW = 0, m_rdPH = 0;
++    bool rdEnsureLocked(uint32_t w)
++    {
++        if (m_rdSW == w) return true;
++        if (m_rdSW) return false; // one main width per run (milestone)
++        for (int k = 0; k < 3; ++k)
++            if (!rdImage(w * m_scale, kRows * m_scale, false, m_rdS[k], m_rdSM[k], m_rdSV[k]) ||
++                !rdImage(w * m_scale, kRows * m_scale, true, m_rdZ[k], m_rdZM[k], m_rdZV[k]))
++            { m_rdOn = false; std::fprintf(stderr, "[rd] shadow target allocation failed: PS2X_RD off\n"); return false; }
++        if (rdBasePrev() && !rdImage(w * m_scale, kRows * m_scale, false, m_rdP, m_rdPM, m_rdPV)) m_rdP = VK_NULL_HANDLE;
++        m_rdMaxW = 640u * m_scale; m_rdMaxH = 512u * m_scale;
++        m_rdSlot = static_cast<size_t>(m_rdMaxW) * m_rdMaxH * 4u;
++        const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++        for (int i = 0; i < kRdBufs; ++i)
++            if (!buffer(m_rdSlot * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, m_rdBuf[i], m_rdBufM[i], &m_rdMap[i]) &&
++                !buffer(m_rdSlot * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv, m_rdBuf[i], m_rdBufM[i], &m_rdMap[i]))
++            { m_rdOn = false; std::fprintf(stderr, "[rd] readback buffer allocation failed: PS2X_RD off\n"); return false; }
++        m_rdSW = w;
++        std::fprintf(stderr, "[rd] main target %05llx w%u: 3 shadow colour+depth targets %ux%u, readback %d x %.1f MB\n",
++                     (unsigned long long)m_rdMainKey, w, w * m_scale, kRows * m_scale, kRdBufs, m_rdSlot * 4.0 / 1048576.0);
++        return true;
++    }
++    // View basis rows (right, up, forward) of a look-at camera (world Y up).
++    static void rdBasis(const std::array<float, 6> &c, float R[9])
++    {
++        float f[3] = {c[3] - c[0], c[4] - c[1], c[5] - c[2]};
++        float l = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]); if (l < 1e-9f) l = 1.0f;
++        for (float &v : f) v /= l;
++        float r[3] = {f[2], 0.0f, -f[0]}; // cross((0,1,0), f)
++        l = std::sqrt(r[0] * r[0] + r[2] * r[2]); if (l < 1e-9f) { r[0] = 1.0f; r[2] = 0.0f; l = 1.0f; }
++        r[0] /= l; r[2] /= l;
++        const float u[3] = {f[1] * r[2] - f[2] * r[1], f[2] * r[0] - f[0] * r[2], f[0] * r[1] - f[1] * r[0]};
++        R[0] = r[0]; R[1] = r[1]; R[2] = r[2]; R[3] = u[0]; R[4] = u[1]; R[5] = u[2]; R[6] = f[0]; R[7] = f[1]; R[8] = f[2];
++    }
++    // View-space delta from camera a's view to camera b's view: v_b = D v_a + T (with the screen axis signs).
++    void rdDelta(const std::array<float, 6> &a, const std::array<float, 6> &b, float out[12]) const
++    {
++        float Ra[9], Rb[9];
++        rdBasis(a, Ra); rdBasis(b, Rb);
++        float D[9], T[3];
++        for (int i = 0; i < 3; ++i)
++            for (int j = 0; j < 3; ++j)
++                D[i * 3 + j] = Rb[i * 3 + 0] * Ra[j * 3 + 0] + Rb[i * 3 + 1] * Ra[j * 3 + 1] + Rb[i * 3 + 2] * Ra[j * 3 + 2];
++        const float dE[3] = {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
++        for (int i = 0; i < 3; ++i) T[i] = Rb[i * 3 + 0] * dE[0] + Rb[i * 3 + 1] * dE[1] + Rb[i * 3 + 2] * dE[2];
++        const float sg[3] = {m_rdSx, m_rdSy, 1.0f};
++        for (int i = 0; i < 3; ++i)
++        {
++            for (int j = 0; j < 3; ++j) out[i * 4 + j] = sg[i] * D[i * 3 + j] * sg[j];
++            out[i * 4 + 3] = sg[i] * T[i];
++        }
++    }
++    static bool rdCamAt(uint64_t seq, std::array<float, 6> &out)
++    {
++        const Ps2xRdCamRec &r = ::g_ps2xRdCams[seq & 255u];
++        if (r.seq.load(std::memory_order_acquire) != seq) return false;
++        for (int i = 0; i < 6; ++i) out[i] = r.c[i];
++        std::atomic_thread_fence(std::memory_order_acquire);
++        return r.seq.load(std::memory_order_relaxed) == seq;
++    }
++    // Camera for this game frame (stamped: the camera committed when the frame's GIF/VIF1 work was kicked; else the
++    // latest commit with a fixed lag) and the previous frame's -> D_k = V(t_k) V(cur)^-1, DP = V(cur) V(prev)^-1.
++    void rdCameraLocked()
++    {
++        m_rdCamDone = true;
++        static const bool s_stLog = std::getenv("PS2X_RD_STLOG") != nullptr;
++        if (s_stLog)
++            std::fprintf(stderr, "[rd:st] f%llu open-tag %u batch-tag %u S %llu 3d %u..%u n %u\n", (unsigned long long)m_rdNFrames,
++                         (m_rdOpenTag >> 30) & 1u ? (m_rdOpenTag >> 19) & 0x7FFu : 9999u, (m_rdTag >> 30) & 1u ? (m_rdTag >> 19) & 0x7FFu : 9999u,
++                         (unsigned long long)g_ps2xSmoothSeq.load(std::memory_order_relaxed), m_rdStMin, m_rdStMax, m_rdStN);
++        m_rdMove = false;
++        if (!m_rdFx && g_ps2xRdFx != 0.0f) { m_rdFx = g_ps2xRdFx; m_rdFy = g_ps2xRdFy; std::fprintf(stderr, "[rd] projection fx=%.2f fy=%.2f (perspective 0x1530D8)\n", m_rdFx, m_rdFy); }
++        const Ps2xSmoothCam sc = g_ps2xSmoothCurr;
++        const std::array<float, 6> now{sc.ex, sc.ey, sc.ez, sc.ax, sc.ay, sc.az};
++        m_rdHist.insert(m_rdHist.begin(), now);
++        if (m_rdHist.size() > 8) m_rdHist.pop_back();
++        std::array<float, 6> cc{};
++        bool have = false;
++        uint64_t cseq = 0;
++        const uint64_t S = g_ps2xSmoothSeq.load(std::memory_order_acquire);
++        if (m_rdStamp && ((m_rdTag >> 30) & 1u) && S)
++        {
++            const uint64_t st = (m_rdTag >> 19) & 0x7FFu;
++            int64_t full = static_cast<int64_t>(S - ((S - st) & 0x7FFu)) + m_rdCamOfs;
++            if (full >= 1 && full <= static_cast<int64_t>(S) && S - static_cast<uint64_t>(full) < 200u && rdCamAt(static_cast<uint64_t>(full), cc))
++            {
++                have = true; cseq = static_cast<uint64_t>(full); ++m_rdNStamp;
++                // the same stamp as the previous frame while the camera was moving: this frame's look-at was not
++                // committed (the game entered it past the hook); measured, its geometry sits halfway to the next commit
++                std::array<float, 6> cn;
++                if (cseq == m_rdPrevSeq && m_rdPrevMoving && rdCamAt(cseq + 1u, cn))
++                {
++                    for (int i = 0; i < 6; ++i) cc[i] = 0.5f * (cc[i] + cn[i]);
++                    ++m_rdNMid;
++                }
++            }
++            else ++m_rdNStampMiss;
++        }
++        if (!have && S >= 2u && m_rdHist.size() >= static_cast<size_t>(m_rdLag) + 1u) { cc = m_rdHist[m_rdLag]; have = true; }
++        const bool hadPrev = m_rdHavePrev;
++        const std::array<float, 6> cp = m_rdPrevCam;
++        m_rdPrevMoving = have && hadPrev && !(cc == cp);
++        m_rdHavePrev = have; m_rdPrevCam = cc; m_rdPrevSeq = cseq;
++        if (!m_rdFx || !have || !hadPrev) return;
++        const float de = std::sqrt((cc[0] - cp[0]) * (cc[0] - cp[0]) + (cc[1] - cp[1]) * (cc[1] - cp[1]) + (cc[2] - cp[2]) * (cc[2] - cp[2]));
++        float Rc[9], Rp[9];
++        rdBasis(cc, Rc); rdBasis(cp, Rp);
++        const float dotf = Rc[6] * Rp[6] + Rc[7] * Rp[7] + Rc[8] * Rp[8];
++        static const bool s_camDbg = std::getenv("PS2X_RD_CAMDBG") != nullptr;
++        if (s_camDbg) std::fprintf(stderr, "[rdcam] f%llu de %.2f dot %.5f\n", (unsigned long long)m_rdNFrames, de, dotf);
++        {
++            // Velocity discontinuity = a cut too (measured: cuts at 17-20 deg / 5-25 units from a near-still camera,
++            // often spread over two stamps; normal motion is < 2 deg and < 1 unit per frame). PS2X_RD_CUTJUMP=0: off.
++            static const bool s_cutJump = [] { const char *e = std::getenv("PS2X_RD_CUTJUMP"); return !(e && *e == '0'); }();
++            const float ang = std::acos(std::clamp(dotf, -1.0f, 1.0f)) * 57.29578f;
++            const float pa = std::min(m_rdJA[0], m_rdJA[1]), pd = std::min(m_rdJD[0], m_rdJD[1]);
++            m_rdJA[1] = m_rdJA[0]; m_rdJA[0] = ang; m_rdJD[1] = m_rdJD[0]; m_rdJD[0] = de;
++            if (s_cutJump && ((ang > 8.0f && ang > 4.0f * pa + 3.0f) || (de > 3.0f && de > 6.0f * pd + 2.0f)))
++            {
++                ++m_rdNCut; ++m_rdNJumpCut;
++                if (s_camDbg) std::fprintf(stderr, "[rdcam] jump cut %.1f deg %.1f\n", ang, de);
++                return;
++            }
++        }
++        if (dotf < 0.94f || de > 40.0f) { ++m_rdNCut; return; } // > ~20 deg or a jump: a cut, no in-betweens
++        const bool still = cc == cp;
++        m_rdCamStill = still;
++        if (still) { ++m_rdNStill; if (!m_rdObj) return; } // camera still: in-betweens only for moving objects
++        for (int k = 0; k < m_rdN; ++k)
++        {
++            const float t = m_rdT[k];
++            std::array<float, 6> ct;
++            for (int i = 0; i < 6; ++i) ct[i] = cp[i] + (cc[i] - cp[i]) * t;
++            rdDelta(cc, ct, m_rdD[k]);
++        }
++        rdDelta(cp, cc, m_rdDP);
++        m_rdMove = true;
++    }
++    // A matchable batch of this frame: queue its vertices for the history copy, return the previous frame's match.
++    uint32_t rdMatchLocked(VkPipeline pipe, uint32_t tbp, uint32_t cbp, uint32_t n, uint32_t first, const int32_t bb[4], const GSVertex *verts, size_t nverts)
++    {
++        static const bool s_dbg = std::getenv("PS2X_RD_DBG") && std::getenv("PS2X_RD_DBG")[0] == '1';
++#define RDDBG(r) do { if (s_dbg) std::fprintf(stderr, "[rddbg] f%llu r%d tbp %x n %u nv %zu bb %d %d %d %d\n", (unsigned long long)m_rdDbgF, r, tbp, n, nverts, bb[0], bb[1], bb[2], bb[3]); } while (0)
++
++        if (!m_rdObj || !n || m_rdPBUsed + n > kRdPrev / (kFloats * 4u)) return kRdNone;
++        uint64_t key = reinterpret_cast<uintptr_t>(pipe);
++        key = key * 0x9E3779B97F4A7C15ull ^ (static_cast<uint64_t>(tbp) << 32 | cbp);
++        key = key * 0x9E3779B97F4A7C15ull ^ n;
++        RdObj o{key, m_rdPBUsed, n, static_cast<uint32_t>(nverts), {bb[0], bb[1], bb[2], bb[3]}, {}, {}};
++        m_rdLastKind = 1; std::memcpy(m_rdLastBB, bb, sizeof(m_rdLastBB));
++        o.xy = static_cast<uint32_t>(m_rdXYCur.size());
++        for (size_t i = 0; i < nverts; ++i) { m_rdXYCur.push_back(verts[i].x); m_rdXYCur.push_back(verts[i].y); }
++        for (int i = 0; i < 16; ++i)
++        {   // 16 sample vertices (GS pixels) for the per-batch motion check next frame
++            const size_t j = nverts ? (static_cast<size_t>(i) * nverts) / 16u : 0u;
++            o.sx[i] = nverts ? verts[j].x : 0.0f; o.sy[i] = nverts ? verts[j].y : 0.0f;
++        }
++        m_rdObjCopy.push_back({static_cast<VkDeviceSize>(first) * kFloats * 4u, static_cast<VkDeviceSize>(m_rdPBUsed) * kFloats * 4u, static_cast<VkDeviceSize>(n) * kFloats * 4u});
++        m_rdPBUsed += n;
++        m_rdObjCur.push_back(o);
++        ++m_rdNObjB;
++        ++m_rdFObj;
++        const uint32_t occ = m_rdObjCnt[key]++;
++        if (!m_rdObjOk) return kRdNone;
++        const auto it = m_rdObjIdx.find(key);
++        if (it == m_rdObjIdx.end()) { RDDBG(6); return kRdNone; }
++        // the previous batch with this key whose sample vertices lie closest (identical meshes such as the two boots
++        // or hands can swap draw order); falls back to the same occurrence when there is only one candidate
++        uint32_t pick = 0xFFFFFFFFu; float bestD = 1e30f;
++        const auto &cand = it->second;
++        for (size_t c = 0; c < cand.size() && c < 64u; ++c)
++        {
++            const uint32_t pi = cand[c];
++            if (m_rdPrevUsed[pi] || m_rdObjPrev[pi].nv != o.nv) continue;
++            float d = 0;
++            for (int i = 0; i < 16; ++i) d += std::fabs(o.sx[i] - m_rdObjPrev[pi].sx[i]) + std::fabs(o.sy[i] - m_rdObjPrev[pi].sy[i]);
++            if (d < bestD) { bestD = d; pick = pi; }
++        }
++        if (pick == 0xFFFFFFFFu) { if (occ >= cand.size() || m_rdPrevUsed[cand[occ]]) { RDDBG(7); return kRdNone; } pick = cand[occ]; }
++        m_rdPrevUsed[pick] = 1;
++        const RdObj &q = m_rdObjPrev[pick];
++        const int cx = (bb[0] + bb[2]) / 2, cy = (bb[1] + bb[3]) / 2, qx = (q.bb[0] + q.bb[2]) / 2, qy = (q.bb[1] + q.bb[3]) / 2;
++        const int w = bb[2] - bb[0], h = bb[3] - bb[1], qw = q.bb[2] - q.bb[0], qh = q.bb[3] - q.bb[1];
++        if (std::abs(cx - qx) > 96 || std::abs(cy - qy) > 96 || std::abs(w - qw) > std::max(32, w / 2) || std::abs(h - qh) > std::max(32, h / 2))
++        { ++m_rdNRej; RDDBG(1); return kRdNone; }
++        // per-batch motion: any sample vertex that moved more than PS2X_RD_MAXMOVE GS pixels (default 24; includes the
++        // camera motion) means a different model, LOD, destroyed state or a fast swing: camera-only, never stretched
++        if (q.nv != o.nv) { ++m_rdNRej; RDDBG(2); return kRdNone; }
++        for (int i = 0; i < 16; ++i)
++            if (std::fabs(o.sx[i] - q.sx[i]) > m_rdMaxMove || std::fabs(o.sy[i] - q.sy[i]) > m_rdMaxMove) { ++m_rdNRejMove; ++m_rdFBig; RDDBG(3); return kRdNone; }
++        if (nverts && q.xy + 2u * nverts <= m_rdXYPrev.size())
++        {   // every vertex: none may move more than the limit, nor stray from the batch's mean motion by more than
++            // PS2X_RD_MAXDEV GS px (a reordered strip or a swapped part shows up as a few vertices going elsewhere)
++            const float *pv = m_rdXYPrev.data() + q.xy;
++            double mx = 0, my = 0;
++            for (size_t i = 0; i < nverts; ++i) { mx += verts[i].x - pv[2 * i]; my += verts[i].y - pv[2 * i + 1]; }
++            mx /= double(nverts); my /= double(nverts);
++            float pdx = 0, pdy = 0;
++            for (size_t i = 0; i < nverts; ++i)
++            {
++                const float dx = verts[i].x - pv[2 * i], dy = verts[i].y - pv[2 * i + 1];
++                if (std::fabs(dx) > m_rdMaxMove || std::fabs(dy) > m_rdMaxMove ||
++                    std::fabs(dx - float(mx)) > m_rdMaxDev || std::fabs(dy - float(my)) > m_rdMaxDev) { ++m_rdNRejMove; ++m_rdFBig; RDDBG(4); return kRdNone; }
++                if (i)
++                {   // coherence: neighbouring vertices move alike (a rotating limb moves at most ~its length per frame);
++                    // a vertex that went somewhere else entirely is a wrong correspondence and would draw a spike
++                    const float ex = verts[i].x - verts[i - 1].x, ey = verts[i].y - verts[i - 1].y;
++                    const float dm = std::sqrt((dx - pdx) * (dx - pdx) + (dy - pdy) * (dy - pdy));
++                    if (dm > m_rdCohK * std::sqrt(ex * ex + ey * ey) + m_rdCohC) { ++m_rdNRejMove; ++m_rdFBig; RDDBG(5); return kRdNone; }
++                }
++                pdx = dx; pdy = dy;
++            }
++        }
++        ++m_rdNMatch;
++        {   // mean screen motion of the match (a rejected part nearby can follow it rigidly)
++            float ax = 0, ay = 0;
++            for (int i = 0; i < 16; ++i) { ax += o.sx[i] - q.sx[i]; ay += o.sy[i] - q.sy[i]; }
++            m_rdLastKind = 2; m_rdLastDx = ax / 16.0f; m_rdLastDy = ay / 16.0f;
++            if (std::fabs(m_rdLastDx) + std::fabs(m_rdLastDy) > 2.0f) ++m_rdFBig;
++        }
++        if (s_dbg) std::fprintf(stderr, "[rddbg] f%llu ok tbp %x n %u nv %zu bb %d %d %d %d\n", (unsigned long long)m_rdDbgF, tbp, n, nverts, bb[0], bb[1], bb[2], bb[3]);
++        return q.off;
++#undef RDDBG
++    }
++    // Frame open: this frame's history becomes the previous one.
++    void rdObjFrameLocked()
++    {
++        m_rdObjOk = m_rdPrevRec && !m_rdObjCur.empty();
++        std::swap(m_rdObjCur, m_rdObjPrev); ++m_rdDbgF;
++        m_rdPrevUsed.assign(m_rdObjPrev.size(), 0);
++        std::swap(m_rdXYCur, m_rdXYPrev); m_rdXYCur.clear();
++        m_rdObjCur.clear(); m_rdObjCnt.clear(); m_rdObjIdx.clear(); m_rdObjCopy.clear();
++        if (m_rdObjOk)
++            for (uint32_t i = 0; i < m_rdObjPrev.size(); ++i) m_rdObjIdx[m_rdObjPrev[i].key].push_back(i);
++        m_rdPar ^= 1; m_rdPBUsed = 0;
++    }
++    // Called after ensureBegun() and before vkCmdBeginRendering for a pass into the main target.
++    void rdPassPreLocked(uint64_t ckey, RTarget *ct, RTarget *zt, uint32_t W, uint32_t off)
++    {
++        m_rdRec = false;
++        m_rdPassRtt = m_rdRttPend; m_rdRow = m_rdPendRow; m_rdCW = m_rdPendCW; m_rdCH = m_rdPendCH; m_rdRttPend = false;
++        if (ckey != m_rdMainKey || !ct || !zt) return;
++        if (!rdEnsureLocked(W)) return;
++        if (!m_rdFrameOpen)
++        {
++            m_rdFrameOpen = true;
++            m_rdOverlay = m_rdFrameRepro = false;
++            ++m_rdNFrames;
++            rdObjFrameLocked();
++            m_rdFObj = m_rdFBig = 0; m_rdCamStill = false;
++            // the camera is resolved at the frame's first re-projected batch (rdCameraLocked); in-betweens are
++            // rendered when the previous frame had one (a cut found then drops them again)
++            m_rdOpenTag = m_rdTag;
++            if (!m_rdFx && g_ps2xRdFx != 0.0f) { m_rdFx = g_ps2xRdFx; m_rdFy = g_ps2xRdFy; std::fprintf(stderr, "[rd] projection fx=%.2f fy=%.2f (perspective 0x1530D8)\n", m_rdFx, m_rdFy); }
++            m_rdMove = m_rdFx != 0.0f && m_rdHavePrev;
++            m_rdCamDone = false; m_rdStN = 0;
++            m_rdKS.clear();
++            if (!m_rdMove) { m_rdObjOk = false; rdCameraLocked(); }
++            m_rdPrevRec = m_rdMove; // this frame's batches are recorded (history for the next frame)
++            if (m_rdMove)
++            {
++                ++m_rdNMove;
++                for (int k = 0; k < m_rdN; ++k)
++                {
++                    VkImageCopy ic{};
++                    ic.srcSubresource = ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++                    const uint32_t rows = std::min<uint32_t>(kRows, std::max<uint32_t>(512u, ct->hiRows));
++                    ic.extent = {W * m_scale, rows * m_scale, 1};
++                    vkCmdCopyImage(m_cmd, ct->img, VK_IMAGE_LAYOUT_GENERAL, m_rdS[k], VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
++                    ic.srcSubresource = ic.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
++                    vkCmdCopyImage(m_cmd, zt->img, VK_IMAGE_LAYOUT_GENERAL, m_rdZ[k], VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
++                    if (m_rdP && m_rdPHave && m_rdPW <= W * m_scale && m_rdPRow * m_scale + m_rdPH <= kRows * m_scale)
++                    {
++                        VkImageCopy pc{};
++                        pc.srcSubresource = pc.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++                        pc.srcOffset = pc.dstOffset = {0, static_cast<int32_t>(m_rdPRow * m_scale), 0};
++                        pc.extent = {m_rdPW, m_rdPH, 1};
++                        barrier();
++                        vkCmdCopyImage(m_cmd, m_rdP, VK_IMAGE_LAYOUT_GENERAL, m_rdS[k], VK_IMAGE_LAYOUT_GENERAL, 1, &pc);
++                    }
++                    static const bool s_holeDbg = std::getenv("PS2X_RD_HOLEDBG") != nullptr; // debug: uncovered pixels magenta
++                    if (s_holeDbg)
++                    {
++                        barrier();
++                        const VkClearColorValue mg{{1.0f, 0.0f, 1.0f, 1.0f}};
++                        const VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++                        vkCmdClearColorImage(m_cmd, m_rdS[k], VK_IMAGE_LAYOUT_GENERAL, &mg, 1, &rr);
++                    }
++                }
++                barrier();
++            }
++        }
++        if (!m_rdMove) return;
++        m_rdRec = true; m_rdCt = ct; m_rdZt = zt; m_rdW = W; m_rdOff = off;
++        m_rdOps.clear();
++    }
++    void rdZeroPushLocked()
++    {
++        const RdPush z{};
++        vkCmdPushConstants(m_cmd, m_gpl, VK_SHADER_STAGE_VERTEX_BIT, 128, sizeof(RdPush), &z);
++    }
++    void rdRecordLocked(VkPipeline pipe, float fix, const VkRect2D &sc, const uint32_t *pc, uint32_t n, uint32_t first, uint8_t mode, float ofx, float ofy, uint32_t prev)
++    {
++        RdOp op;
++        op.pipe = pipe; op.fix = fix; op.sc = sc; std::memcpy(op.pc, pc, sizeof(op.pc)); op.n = n; op.first = first; op.mode = mode; op.ofx = ofx; op.ofy = ofy;
++        op.prev = (mode && m_rdObjOk) ? prev : kRdNone;
++        op.pk = m_rdPk; op.persp = m_rdPkPersp;
++        if (mode && m_rdLastKind) { op.kind = op.prev != kRdNone ? m_rdLastKind : 1; std::memcpy(op.bb, m_rdLastBB, sizeof(op.bb)); op.dx = m_rdLastDx; op.dy = m_rdLastDy; }
++        m_rdOps.push_back(op);
++        ++m_rdNOps; if (mode) ++m_rdNRepro;
++    }
++    // PS2X_RD_GPUPROF=1: GPU timestamps per command-buffer segment (begin .. frame submit) and around each replay
++    VkQueryPool m_gpPool = VK_NULL_HANDLE; bool m_gpOn = false; float m_gpPeriod = 1.0f;
++    uint32_t m_gpN[2]{}; uint8_t m_gpType[2][64]{}; double m_gpFrameMs = 0, m_gpRepMs = 0; uint64_t m_gpFrames = 0;
++    void rdGpBeginLocked()
++    {
++        static const bool s_on = std::getenv("PS2X_RD_GPUPROF") != nullptr;
++        if (!s_on) return;
++        if (!m_gpPool)
++        {
++            VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(m_phys, &pp); m_gpPeriod = pp.limits.timestampPeriod;
++            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 128;
++            if (vkCreateQueryPool(m_dev, &qi, nullptr, &m_gpPool) != VK_SUCCESS) return;
++            m_gpOn = true;
++        }
++        const uint32_t s = m_slot;
++        if (m_gpN[s] > 1)
++        {
++            uint64_t ts[64];
++            if (vkGetQueryPoolResults(m_dev, m_gpPool, s * 64u, m_gpN[s], sizeof(ts), ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
++            {
++                const double k = m_gpPeriod * 1e-6;
++                for (uint32_t i = 1; i < m_gpN[s]; ++i)
++                {
++                    if (m_gpType[s][i] == 2 && m_gpType[s][i - 1] == 1) m_gpRepMs += double(ts[i] - ts[i - 1]) * k;
++                    if (m_gpType[s][i] == 3) { m_gpFrameMs += double(ts[i] - ts[0]) * k; ++m_gpFrames; }
++                }
++            }
++        }
++        vkCmdResetQueryPool(m_cmd, m_gpPool, s * 64u, 64u);
++        vkCmdWriteTimestamp(m_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpPool, s * 64u);
++        m_gpN[s] = 1; m_gpType[s][0] = 0;
++    }
++    void rdGpMarkLocked(uint8_t type)
++    {
++        if (!m_gpOn || !m_begun) return;
++        const uint32_t s = m_slot;
++        if (m_gpN[s] == 0 || m_gpN[s] >= 64u) return;
++        vkCmdWriteTimestamp(m_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_gpPool, s * 64u + m_gpN[s]);
++        m_gpType[s][m_gpN[s]++] = type;
++    }
++    void rdReplayLocked()
++    {
++        static const bool s_noReplay = std::getenv("PS2X_RD_NOREPLAY") != nullptr; // debug: cost split
++        if (!m_rdCamDone && m_rdStN)
++        {   // the frame's camera: the newest stamp of its 3D batches (a pass without 3D needs no camera)
++            m_rdTag = (1u << 30) | (m_rdStMax << 19);
++            rdCameraLocked();
++            if (!m_rdMove) m_rdObjOk = false;
++        }
++        if (!m_rdObjCopy.empty())
++        {   // this pass's matchable vertices -> this frame's history buffer (read by the next frame's in-betweens)
++            barrier();
++            vkCmdCopyBuffer(m_cmd, m_ring, m_rdPB[m_rdPar], static_cast<uint32_t>(m_rdObjCopy.size()), m_rdObjCopy.data());
++            barrier();
++            m_rdObjCopy.clear();
++        }
++        if (m_rdOps.empty() || !m_rdMove || s_noReplay) { m_rdOps.clear(); return; }
++        if (m_rdKS.size() >= 8u && !m_rdKEnv)
++        {   // q = 1 (affine) 3D batches take their depth from z with this frame's measured scale (median z/q)
++            std::vector<float> ks = m_rdKS;
++            std::nth_element(ks.begin(), ks.begin() + ks.size() / 2, ks.end());
++            m_rdK = ks[ks.size() / 2];
++        }
++        if (m_rdPairOn)
++        {
++            m_rdPairMap.clear();
++            for (const RdOp &op : m_rdOps) if (op.mode && op.persp) m_rdPairMap.emplace(op.pk, op.first);
++            if (m_rdFollow && m_rdObjOk)
++            {   // a part that failed its own match (a fast limb, hair, a held item) moves rigidly with the matched part it
++                // overlaps most, instead of riding with the camera (which detaches it from the body by the parallax error)
++                const size_t N = m_rdOps.size();
++                auto small = [](const int32_t *b) { return b[2] - b[0] < 320 && b[3] - b[1] < 300 && b[2] > b[0] && b[3] > b[1]; };
++                for (size_t i = 0; i < N; ++i)
++                {
++                    RdOp &op = m_rdOps[i];
++                    if (op.kind != 1 || !small(op.bb)) continue;
++                    long best = 0; const RdOp *bo = nullptr;
++                    const size_t j0 = i > 96 ? i - 96 : 0, j1 = std::min(N, i + 97);
++                    for (size_t j = j0; j < j1; ++j)
++                    {
++                        const RdOp &d = m_rdOps[j];
++                        if (d.kind != 2 || !small(d.bb) || std::fabs(d.dx) > 96.0f || std::fabs(d.dy) > 96.0f) continue;
++                        const long ox = std::min(op.bb[2], d.bb[2]) - std::max(op.bb[0], d.bb[0]) + 4, oy = std::min(op.bb[3], d.bb[3]) - std::max(op.bb[1], d.bb[1]) + 4;
++                        if (ox <= 0 || oy <= 0) continue;
++                        const long a = ox * oy + (long)(d.bb[2] - d.bb[0]) * (d.bb[3] - d.bb[1]) / 64; // prefer the big body
++                        if (a > best) { best = a; bo = &d; }
++                    }
++                    if (bo) { op.follow = true; op.fdx = bo->dx; op.fdy = bo->dy; ++m_rdNFollow; }
++                }
++            }
++            for (RdOp &op : m_rdOps)
++                if (op.mode && !op.persp) { const auto it = m_rdPairMap.find(op.pk); if (it != m_rdPairMap.end()) { op.pair = it->second; ++m_rdNPair; } }
++        }
++        rdGpMarkLocked(1);
++        for (int k = 0; k < m_rdN; ++k)
++        {
++            if (m_rdPassRtt && m_rdCW)
++            {   // this pass samples the main target itself: give the shadow pass its own shadow as the RTT copy
++                VkImageCopy ic{};
++                ic.srcSubresource = ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++                ic.srcOffset = {0, static_cast<int32_t>(m_rdRow * m_scale), 0};
++                ic.extent = {m_rdCW * m_scale, m_rdCH * m_scale, 1};
++                vkCmdCopyImage(m_cmd, m_rdS[k], VK_IMAGE_LAYOUT_GENERAL, m_rttImg, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
++                barrier();
++            }
++            VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
++            ca.imageView = m_rdSV[k]; ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL; ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++            VkRenderingAttachmentInfo za = ca;
++            za.imageView = m_rdZV[k];
++            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
++            ri.renderArea = {{0, 0}, {m_rdW * m_scale, kRows * m_scale}};
++            ri.layerCount = 1;
++            ri.colorAttachmentCount = 1; ri.pColorAttachments = &ca; ri.pDepthAttachment = &za;
++            vkCmdBeginRendering(m_cmd, &ri);
++            VkViewport vpt{0, static_cast<float>(m_rdOff * m_scale), static_cast<float>(m_rdW * m_scale), static_cast<float>(kRows * m_scale), 0.0f, 1.0f};
++            vkCmdSetViewport(m_cmd, 0, 1, &vpt);
++            vkCmdSetLineWidth(m_cmd, m_rdLineW);
++            const VkBuffer vbs0[3] = {m_ring, m_ring, m_ring}; const VkDeviceSize zs0[3] = {0, 0, 0};
++            vkCmdBindVertexBuffers(m_cmd, 0, 3, vbs0, zs0);
++            bool boundRing = true;
++            vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_gpl, 0, 1, &m_set, 0, nullptr);
++            VkPipeline last = VK_NULL_HANDLE;
++            int lastMode = -1; float lastOx = -1e9f, lastOy = -1e9f; bool lastPaired = false, lastFol = false;
++            float lastFix = -1.0f; VkRect2D lastSc{{-1, -1}, {0, 0}}; const RdOp *lastOp = nullptr;
++            for (const RdOp &op : m_rdOps)
++            {
++                if (op.pipe != last) { vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, op.pipe); last = op.pipe; }
++                if (op.fix != lastFix) { const float bc[4] = {op.fix, op.fix, op.fix, op.fix}; vkCmdSetBlendConstants(m_cmd, bc); lastFix = op.fix; }
++                if (std::memcmp(&op.sc, &lastSc, sizeof(lastSc)) != 0) { vkCmdSetScissor(m_cmd, 0, 1, &op.sc); lastSc = op.sc; }
++                if (!lastOp || std::memcmp(op.pc, lastOp->pc, 128) != 0)
++                    vkCmdPushConstants(m_cmd, m_gpl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, op.pc);
++                lastOp = &op;
++                const int mode = !op.mode ? 0 : op.prev != kRdNone ? 2 : 1;
++                const bool paired = op.pair != 0xFFFFFFFFu && mode != 0;
++                const bool fol = op.follow && mode == 1;
++                if (mode != lastMode || op.ofx != lastOx || op.ofy != lastOy || paired != lastPaired || fol || lastFol)
++                {
++                    lastFol = fol;
++                    lastPaired = paired;
++                    RdPush rp{};
++                    rp.rd0[0] = static_cast<float>(fol ? 4 : mode == 2 && m_rdScreen ? 3 : mode); rp.rd0[1] = m_rdFx; rp.rd0[2] = m_rdFy; rp.rd0[3] = m_rdK;
++                    rp.rd1[0] = 2048.0f - op.ofx; rp.rd1[1] = 2048.0f - op.ofy; rp.rd1[2] = paired ? -1e-6f : 1e-6f; rp.rd1[3] = m_rdT[k];
++                    std::memcpy(rp.r, m_rdD[k], sizeof(rp.r));
++                    std::memcpy(rp.rp, m_rdDP, sizeof(rp.rp));
++                    if (fol) { rp.rp[0] = op.fdx; rp.rp[1] = op.fdy; }
++                    vkCmdPushConstants(m_cmd, m_gpl, VK_SHADER_STAGE_VERTEX_BIT, 128, sizeof(RdPush), &rp);
++                    lastMode = mode; lastOx = op.ofx; lastOy = op.ofy;
++                }
++                if (mode == 2)
++                {   // stream 1 = the matched batch's previous-frame vertices
++                    const VkBuffer vb2[3] = {m_ring, m_rdPB[m_rdPar ^ 1], m_ring};
++                    const VkDeviceSize vo2[3] = {static_cast<VkDeviceSize>(op.first) * kFloats * 4u, static_cast<VkDeviceSize>(op.prev) * kFloats * 4u,
++                                                 static_cast<VkDeviceSize>(paired ? op.pair : op.first) * kFloats * 4u};
++                    vkCmdBindVertexBuffers(m_cmd, 0, 3, vb2, vo2);
++                    boundRing = false;
++                    vkCmdDraw(m_cmd, op.n, 1, 0, 0);
++                }
++                else if (paired)
++                {
++                    const VkBuffer vb3[3] = {m_ring, m_ring, m_ring};
++                    const VkDeviceSize vo3[3] = {static_cast<VkDeviceSize>(op.first) * kFloats * 4u, static_cast<VkDeviceSize>(op.first) * kFloats * 4u, static_cast<VkDeviceSize>(op.pair) * kFloats * 4u};
++                    vkCmdBindVertexBuffers(m_cmd, 0, 3, vb3, vo3);
++                    boundRing = false;
++                    vkCmdDraw(m_cmd, op.n, 1, 0, 0);
++                }
++                else
++                {
++                    if (!boundRing) { vkCmdBindVertexBuffers(m_cmd, 0, 3, vbs0, zs0); boundRing = true; }
++                    vkCmdDraw(m_cmd, op.n, 1, op.first, 0);
++                }
++            }
++            vkCmdEndRendering(m_cmd);
++            barrier();
++        }
++        m_rdOps.clear();
++        m_lastPipe = VK_NULL_HANDLE;
++        rdGpMarkLocked(2);
++    }
++    // Frame boundary: the main target (rt) is sampled into another target. Copy the visible region of the real target
++    // and the shadows into this interval's host buffer: [t0, t1, t2, real].
++    void rdReclaimLocked()
++    {
++        const uint32_t r = g_ps2xRd.released.exchange(0u);
++        for (int i = 0; i < kRdBufs; ++i)
++            if ((r >> i) & 1u) m_rdState[i] = 0;
++    }
++    void rdSnapshotLocked(RTarget &rt, uint32_t row, uint32_t cw, uint32_t ch)
++    {
++        if (!m_rdFrameOpen || !m_rdSW) return;
++        if (!m_rdCamDone) { m_rdTag = m_rdOpenTag; rdCameraLocked(); m_rdMove = false; } // no 3D this frame: real image only
++        m_rdFrameOpen = false;
++        ++m_rdSnapCnt;
++        uint32_t w = std::min(cw * m_scale, m_rdMaxW), h = std::min(ch * m_scale, m_rdMaxH);
++        if (m_presH && m_presW == w) h = std::min(h, m_presH); // only the displayed rows
++        if (!w || !h) return;
++        if (m_rdWr < 0)
++        {
++            rdReclaimLocked();
++            for (int j = 0; j < kRdBufs; ++j)
++                if (m_rdState[j] == 0) { m_rdWr = j; break; }
++            if (m_rdWr < 0) { ++m_rdNNoBuf; return; } // the host still holds every buffer: no set this frame
++            m_rdState[m_rdWr] = 1;
++        }
++        {
++            // Hidden camera change: the camera stamp is still but most of the scene moved (the game renders an
++            // occasional frame from another view, ~17 deg off, on the dump_4690 hill). Interpolating into and out of
++            // it turns a one-frame native glitch into a visible whip: show only the real image (a cut).
++            // PS2X_RD_HIDDENCUT=0: off.
++            static const bool s_hc = [] { const char *e = std::getenv("PS2X_RD_HIDDENCUT"); return !(e && *e == '0'); }();
++            static const bool s_fmLog = std::getenv("PS2X_RD_FMLOG") != nullptr;
++            const bool hidden = m_rdCamStill && m_rdFObj >= 16 && m_rdFBig * 4u > m_rdFObj;
++            if (s_fmLog && m_rdFObj) std::fprintf(stderr, "[rd:fm] pub %llu f%llu obj %u big %u still %d move %d%s\n", (unsigned long long)m_rdNPub, (unsigned long long)m_rFrames, m_rdFObj, m_rdFBig, (int)m_rdCamStill, (int)m_rdMove, hidden ? " HIDDEN" : "");
++            if (hidden && s_hc && m_rdMove) { m_rdMove = false; ++m_rdNHiddenCut; }
++        }
++        const int i = m_rdWr; // a second boundary in the same interval overwrites (same command stream order)
++        {
++            // Screen-edge fill (PS2X_RD_EDGEFILL=1, default off: the far-point band is ~0 because the uncovered wedge comes from near-geometry parallax). The game clips its geometry to the real view, so an in-between
++            // camera turned back toward the previous frame uncovers a band at the screen edge that shows whatever the
++            // shadow held (an earlier pass: the sea's left-edge sliver / striped wedge). Clamp the real image's edge
++            // pixels into that band (same position, so the HUD stays intact; a clamped edge column would smear it). Band width: where the real view's edge lands in the in-between view (far points).
++            static const bool s_edge = [] { const char *e = std::getenv("PS2X_RD_EDGEFILL"); return e && *e == '1'; }(); // off: BASEPREV covers it
++            static const bool s_edgeLog = std::getenv("PS2X_RD_EDGELOG") != nullptr;
++            if (s_edge && m_rdMove && m_rdFx != 0.0f && m_rdFy != 0.0f)
++            {
++                const float fxp = std::fabs(m_rdFx) * m_scale, fyp = std::fabs(m_rdFy) * m_scale, hw = 0.5f * w, hh = 0.5f * h;
++                const int32_t y0 = static_cast<int32_t>(row * m_scale);
++                bool any = false;
++                for (int k = 0; k < m_rdN && k < 3; ++k)
++                {
++                    const float *D = m_rdD[k];
++                    auto px = [&](float vx, float vy, float &ox, float &oy) {
++                        const float x = D[0] * vx + D[1] * vy + D[2], y = D[4] * vx + D[5] * vy + D[6], z = D[8] * vx + D[9] * vy + D[10];
++                        if (z <= 1e-3f) { ox = oy = 0.0f; return false; }
++                        ox = fxp * x / z; oy = fyp * y / z; return true; };
++                    float lx, ly, rx, ry, tx, ty, bx, by;
++                    const bool okL = px(-hw / fxp, 0.0f, lx, ly), okR = px(hw / fxp, 0.0f, rx, ry);
++                    const bool okT = px(0.0f, -hh / fyp, tx, ty), okB = px(0.0f, hh / fyp, bx, by);
++                    const float m = 1.25f, pad = 2.0f * m_scale, cap = 0.25f;
++                    const uint32_t bl = okL && lx > -hw ? static_cast<uint32_t>(std::min((lx + hw) * m + pad, cap * w)) : 0u;
++                    const uint32_t br = okR && rx < hw ? static_cast<uint32_t>(std::min((hw - rx) * m + pad, cap * w)) : 0u;
++                    const uint32_t bt = okT && ty > -hh ? static_cast<uint32_t>(std::min((ty + hh) * m + pad, cap * h)) : 0u;
++                    const uint32_t bb = okB && by < hh ? static_cast<uint32_t>(std::min((hh - by) * m + pad, cap * h)) : 0u;
++                    if (s_edgeLog) std::fprintf(stderr, "[rd:edge] k%d bands L %u R %u T %u B %u\n", k, bl, br, bt, bb);
++                    auto blit = [&](int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1, int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1) {
++                        if (dx1 <= dx0 || dy1 <= dy0) return;
++                        VkImageBlit b{};
++                        b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++                        b.srcOffsets[0] = {sx0, sy0, 0}; b.srcOffsets[1] = {sx1, sy1, 1};
++                        b.dstOffsets[0] = {dx0, dy0, 0}; b.dstOffsets[1] = {dx1, dy1, 1};
++                        vkCmdBlitImage(m_cmd, rt.img, VK_IMAGE_LAYOUT_GENERAL, m_rdS[k], VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
++                        any = true; };
++                    const int32_t W = static_cast<int32_t>(w), H = static_cast<int32_t>(h);
++                    if (bl) blit(0, y0, static_cast<int32_t>(bl), y0 + H, 0, y0, static_cast<int32_t>(bl), y0 + H);
++                    if (br) blit(W - static_cast<int32_t>(br), y0, W, y0 + H, W - static_cast<int32_t>(br), y0, W, y0 + H);
++                    if (bt) blit(0, y0, W, y0 + static_cast<int32_t>(bt), 0, y0, W, y0 + static_cast<int32_t>(bt));
++                    if (bb) blit(0, y0 + H - static_cast<int32_t>(bb), W, y0 + H, 0, y0 + H - static_cast<int32_t>(bb), W, y0 + H);
++                    if (bl || br || bt || bb) ++m_rdNEdge;
++                }
++                if (any) barrier();
++            }
++        }
++        for (int k = 0; k < 4; ++k)
++        {
++            if (k < 3 && (!m_rdMove || k >= m_rdN)) continue; // camera still: only the real image
++            VkBufferImageCopy bc{};
++            bc.bufferOffset = static_cast<VkDeviceSize>(m_rdSlot) * k;
++            bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++            bc.imageOffset = {0, static_cast<int32_t>(row * m_scale), 0};
++            bc.imageExtent = {w, h, 1};
++            const VkImage src = k < 3 ? m_rdS[k] : rt.img;
++            vkCmdCopyImageToBuffer(m_cmd, src, VK_IMAGE_LAYOUT_GENERAL, m_rdBuf[i], 1, &bc);
++        }
++        barrier(true);
++        if (m_rdP)
++        {
++            VkImageCopy pc{};
++            pc.srcSubresource = pc.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++            pc.srcOffset = pc.dstOffset = {0, static_cast<int32_t>(row * m_scale), 0};
++            pc.extent = {w, h, 1};
++            vkCmdCopyImage(m_cmd, rt.img, VK_IMAGE_LAYOUT_GENERAL, m_rdP, VK_IMAGE_LAYOUT_GENERAL, 1, &pc);
++            barrier();
++            m_rdPHave = true; m_rdPRow = row; m_rdPW = w; m_rdPH = h;
++        }
++        m_rdBW[i] = w; m_rdBH[i] = h; m_rdBMove[i] = m_rdMove ? 1 : 0;
++        m_rdBBB[i] = m_rdSnapBB; m_rdBV[i] = m_rdSnapV; m_rdBDst[i] = m_rdSnapDst; m_rdBTex[i] = m_rdSnapTex; m_rdBRow[i] = row; m_rdBF[i] = m_rFrames; m_rdBSnapN[i] = (m_rdBSnapF[i] == m_rdNPub) ? m_rdBSnapN[i] + 1 : 1; m_rdBSnapF[i] = m_rdNPub;
++        ++m_rdNSnap;
++    }
++    uint32_t m_rdSnapBB = 0, m_rdSnapV = 0, m_rdBBB[kRdBufs] = {}, m_rdBV[kRdBufs] = {}; uint32_t m_rdSnapDst = 0, m_rdSnapTex = 0, m_rdBDst[kRdBufs] = {}, m_rdBTex[kRdBufs] = {}; uint32_t m_rdBRow[kRdBufs] = {}, m_rdBSnapN[kRdBufs] = {}; uint64_t m_rdBF[kRdBufs] = {}, m_rdBSnapF[kRdBufs] = {};
++    // PS2X_RD_SPIKE=1: cheap detector for a one-off wrong image. Each published set gets a 32x18 luma signature
++    // (4x4-pixel patch means) per image; a real image that differs from both neighbours while they agree, or an
++    // in-between that differs from both real images while they agree, is logged with its metadata.
++    struct RdSig { float v[4][576]; bool have[4]; std::vector<uint8_t> th[4]; uint32_t dst, tex, bby, vv; uint32_t row, w, h, snapN; int moved; uint64_t f, seq; };
++    RdSig m_rdSig[3]{}; int m_rdSigN = 0; uint64_t m_rdNSpikeR = 0, m_rdNSpikeI = 0;
++    static float rdSigDiff(const float *a, const float *b, float *frac)
++    {
++        float s = 0.0f; int n = 0;
++        for (int c = 0; c < 576; ++c) { const float d = std::fabs(a[c] - b[c]); s += d; n += d > 30.0f; }
++        if (frac) *frac = n / 576.0f;
++        return s / 576.0f;
++    }
++    void rdSpikeLocked(int i)
++    {
++        RdSig &g = m_rdSig[m_rdSigN % 3];
++        const uint32_t w = m_rdBW[i], h = m_rdBH[i];
++        g.bby = m_rdBBB[i]; g.vv = m_rdBV[i]; g.dst = m_rdBDst[i]; g.tex = m_rdBTex[i]; g.row = m_rdBRow[i]; g.w = w; g.h = h; g.snapN = m_rdBSnapN[i]; g.moved = m_rdBMove[i] ? m_rdN : 0; g.f = m_rdBF[i]; g.seq = m_rdNPub;
++        for (int k = 0; k < 4; ++k)
++        {
++            g.have[k] = (k == 3 || k < g.moved) && w >= 64 && h >= 36;
++            if (!g.have[k]) continue;
++            const uint8_t *p = static_cast<const uint8_t *>(m_rdMap[i]) + m_rdSlot * k;
++            for (int cy = 0; cy < 18; ++cy)
++                for (int cx = 0; cx < 32; ++cx)
++                {
++                    const uint32_t x0 = (cx * 2u + 1u) * w / 64u, y0 = (cy * 2u + 1u) * h / 36u;
++                    float acc = 0.0f;
++                    for (uint32_t dy = 0; dy < 4; ++dy)
++                        for (uint32_t dx = 0; dx < 4; ++dx)
++                        {
++                            const uint8_t *q = p + (static_cast<size_t>(std::min(y0 + dy, h - 1)) * w + std::min(x0 + dx, w - 1)) * 4u;
++                            acc += 0.299f * q[0] + 0.587f * q[1] + 0.114f * q[2];
++                        }
++                    g.v[k][cy * 32 + cx] = acc / 16.0f;
++                }
++            static const bool s_thumb = std::getenv("PS2X_RD_SPIKEDUMP") != nullptr;
++            if (s_thumb)
++            {
++                g.th[k].resize(480u * 336u);
++                for (uint32_t y = 0; y < 336u; ++y)
++                    for (uint32_t x = 0; x < 480u; ++x)
++                    {
++                        const uint8_t *q = p + (static_cast<size_t>(std::min(y * h / 336u, h - 1)) * w + x * w / 480u) * 4u;
++                        g.th[k][y * 480u + x] = static_cast<uint8_t>((q[0] * 77 + q[1] * 150 + q[2] * 29) >> 8);
++                    }
++            }
++        }
++        ++m_rdSigN;
++        if (m_rdSigN < 3) return;
++        const RdSig &a = m_rdSig[(m_rdSigN - 3) % 3], &b = m_rdSig[(m_rdSigN - 2) % 3], &c = m_rdSig[(m_rdSigN - 1) % 3];
++        if (!a.have[3] || !b.have[3] || !c.have[3] || a.w != b.w || b.w != c.w || a.h != b.h || b.h != c.h) return;
++        float fab, fbc, fac;
++        rdSigDiff(b.v[3], a.v[3], &fab); rdSigDiff(b.v[3], c.v[3], &fbc); const float mac = rdSigDiff(a.v[3], c.v[3], &fac);
++        if (fab > 0.15f && fbc > 0.15f && fac < 0.03f)
++        {
++            ++m_rdNSpikeR;
++            if (const char *pr = std::getenv("PS2X_VK_PRING"); pr && m_rdNSpikeR <= 4) { char p[600]; std::snprintf(p, sizeof(p), "%s/pring_%llu.pgm", pr, (unsigned long long)m_rdNSpikeR); presRingDump(p); }
++            if (const char *dd = std::getenv("PS2X_RD_SPIKEDUMP"); dd && m_rdNSpikeR <= 4 && !a.th[3].empty() && !b.th[3].empty() && !c.th[3].empty())
++            {   // a | b | c real images, then b's in-betweens (480x336 grey)
++                char path[600]; std::snprintf(path, sizeof(path), "%s/spike_%llu.pgm", dd, (unsigned long long)m_rdNSpikeR);
++                if (FILE *f = std::fopen(path, "wb"))
++                {
++                    std::fprintf(f, "P5\n%u %u\n255\n", 480u * 3u, 336u * 2u);
++                    const std::vector<uint8_t> *row1[3] = {&a.th[3], &b.th[3], &c.th[3]};
++                    const std::vector<uint8_t> *row2[3] = {&b.th[0], &b.th[1], &b.th[2]};
++                    std::vector<uint8_t> line(480u * 3u);
++                    for (int r = 0; r < 2; ++r)
++                        for (uint32_t y = 0; y < 336u; ++y)
++                        {
++                            for (int j = 0; j < 3; ++j)
++                            {
++                                const std::vector<uint8_t> &t = r == 0 ? *row1[j] : *row2[j];
++                                for (uint32_t x = 0; x < 480u; ++x) line[j * 480u + x] = t.size() == 480u * 336u ? t[y * 480u + x] : 0;
++                            }
++                            std::fwrite(line.data(), 1, line.size(), f);
++                        }
++                    std::fclose(f);
++                }
++            }
++            std::fprintf(stderr, "[rd:spike] REAL set %llu f%llu frac %.2f/%.2f (neighbours %.2f, mad %.1f) row %u %ux%u snaps %u moved %d | prev row %u snaps %u, next row %u snaps %u next moved %d | dst fb %x/%x/%x tex %x/%x/%x | dst y %u-%u/%u-%u/%u-%u src v %u-%u/%u-%u/%u-%u\n",
++                         (unsigned long long)b.seq, (unsigned long long)b.f, fab, fbc, fac, mac, b.row, b.w, b.h, b.snapN, b.moved, a.row, a.snapN, c.row, c.snapN, c.moved, a.dst, b.dst, c.dst, a.tex, b.tex, c.tex, a.bby & 0xFFFFu, a.bby >> 16, b.bby & 0xFFFFu, b.bby >> 16, c.bby & 0xFFFFu, c.bby >> 16, a.vv & 0xFFFFu, a.vv >> 16, b.vv & 0xFFFFu, b.vv >> 16, c.vv & 0xFFFFu, c.vv >> 16);
++        }
++        // in-betweens of c lie between b's real image and c's real image
++        float fr;
++        rdSigDiff(b.v[3], c.v[3], &fr);
++        if (fr < 0.03f)
++            for (int k = 0; k < 3; ++k)
++            {
++                if (!c.have[k]) continue;
++                float f1, f2; rdSigDiff(c.v[k], b.v[3], &f1); rdSigDiff(c.v[k], c.v[3], &f2);
++                if (f1 > 0.15f && f2 > 0.15f)
++                {
++                    ++m_rdNSpikeI;
++                    std::fprintf(stderr, "[rd:spike] INBETWEEN set %llu f%llu img %d frac %.2f/%.2f (reals %.2f) row %u %ux%u snaps %u moved %d\n",
++                                 (unsigned long long)c.seq, (unsigned long long)c.f, k, f1, f2, fr, c.row, c.w, c.h, c.snapN, c.moved);
++                }
++            }
++    }
++    uint32_t m_rdFObj = 0, m_rdFBig = 0; uint64_t m_rdNHiddenCut = 0; bool m_rdCamStill = false;
++    uint64_t m_rdNEdge = 0;
++    void rdPublishLocked(int i)
++    {
++        static const bool s_spike = std::getenv("PS2X_RD_SPIKE") != nullptr;
++        if (s_spike) rdSpikeLocked(i);
++        std::lock_guard<std::mutex> g(g_ps2xRd.m);
++        if (!g_ps2xRd.taken && g_ps2xRd.idx >= 0) m_rdState[g_ps2xRd.idx] = 0; // never picked up: reuse
++        g_ps2xRd.idx = i; g_ps2xRd.taken = false;
++        for (int k = 0; k < 4; ++k) g_ps2xRd.img[k] = static_cast<const uint8_t *>(m_rdMap[i]) + m_rdSlot * k;
++        g_ps2xRd.w = m_rdBW[i]; g_ps2xRd.h = m_rdBH[i]; g_ps2xRd.moved = m_rdBMove[i] ? m_rdN : 0; // moved = in-betweens
++        g_ps2xRd.t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++        ++g_ps2xRd.seq;
++        m_rdState[i] = 2;
++        ++m_rdNPub;
++    }
++    // endFrame, after the submit. mode 0: submitWait (everything is complete), 1: async (the previous interval's
++    // buffer completes with the previous slot), 2: nothing submitted (wait for everything).
++    float m_rdJA[2]{0.0f, 0.0f}, m_rdJD[2]{0.0f, 0.0f}; uint64_t m_rdNJumpCut = 0;
++    int m_rdLazyWr = -1; uint32_t m_rdLazySlot = 0;
++    void rdSlotDoneLocked(uint32_t i)
++    {
++        if (m_rdLazyWr >= 0 && m_rdLazySlot == i) { const int w = m_rdLazyWr; m_rdLazyWr = -1; rdPublishLocked(w); }
++    }
++    uint32_t m_rdSnapCnt = 0; uint64_t m_rdIntN = 0;
++    void rdEndFrameLocked(int mode)
++    {
++        if (!m_rdOn) return;
++        {
++            static const bool s_ilog = std::getenv("PS2X_RD_INTLOG") != nullptr; static int s_n = 0;
++            ++m_rdIntN;
++            if (s_ilog && m_rdSnapCnt != 1 && s_n < 400) { ++s_n; std::fprintf(stderr, "[rd:int] interval %llu f%llu snapshots %u\n", (unsigned long long)m_rdIntN, (unsigned long long)m_rFrames, m_rdSnapCnt); }
++            m_rdSnapCnt = 0;
++        }
++        if (mode == 1)
++        {
++            static const bool s_lazy = [] { const char *e = std::getenv("PS2X_VK_LAZYPRES"); return e && *e == '1'; }();
++            if (m_rdPrevWr >= 0)
++            {
++                if (s_lazy && m_pendB[m_slot] && vkGetFenceStatus(m_dev, m_fenceB[m_slot]) != VK_SUCCESS)
++                {
++                    if (m_rdLazyWr >= 0) waitSlot(m_rdLazySlot); // an older one still pending: publish it first
++                    m_rdLazyWr = m_rdPrevWr; m_rdLazySlot = m_slot;
++                }
++                else { m_wWhy = 5; waitSlot(m_slot); m_wWhy = 0; rdPublishLocked(m_rdPrevWr); }
++            }
++            m_rdPrevWr = m_rdWr;
++        }
++        else
++        {
++            if (m_rdPrevWr >= 0 || m_rdWr >= 0) waitAllLocked();
++            if (m_rdPrevWr >= 0) rdPublishLocked(m_rdPrevWr);
++            if (m_rdWr >= 0) rdPublishLocked(m_rdWr);
++            m_rdPrevWr = -1;
++        }
++        m_rdWr = -1;
++        static const bool s_log = [] { const char *e = std::getenv("PS2X_RD_LOG"); return !(e && e[0] == '0'); }();
++        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++        if (m_rdT0 <= 0) m_rdT0 = now;
++        if (s_log && now - m_rdT0 >= 5.0)
++        {
++            std::fprintf(stderr, "[rd] %.1fs: game frames %llu (in-betweens %llu, cuts %llu, camera still %llu, stamped %llu/%llu missed/%llu halfway) | objects %llu matched %llu rejected %llu (moved %llu) paired %llu follow %llu | ops %llu (re-projected %llu) | snapshots %llu published %llu, no free buffer %llu | replay cpu %.2f ms/frame K=%.0f | gpu frame %.2f replay %.2f ms\n",
++                         now - m_rdT0, (unsigned long long)m_rdNFrames, (unsigned long long)m_rdNMove, (unsigned long long)m_rdNCut, (unsigned long long)m_rdNStill, (unsigned long long)m_rdNStamp, (unsigned long long)m_rdNStampMiss, (unsigned long long)m_rdNMid,
++                         (unsigned long long)m_rdNObjB, (unsigned long long)m_rdNMatch, (unsigned long long)m_rdNRej, (unsigned long long)m_rdNRejMove, (unsigned long long)m_rdNPair, (unsigned long long)m_rdNFollow,
++                         (unsigned long long)m_rdNOps, (unsigned long long)m_rdNRepro, (unsigned long long)m_rdNSnap, (unsigned long long)m_rdNPub,
++                         (unsigned long long)m_rdNNoBuf, m_rdNFrames ? m_rdRepMs / double(m_rdNFrames) : 0.0, m_rdK,
++                         m_gpFrames ? m_gpFrameMs / double(m_gpFrames) : 0.0, m_rdNFrames ? m_gpRepMs / double(m_rdNFrames) : 0.0);
++            m_gpFrameMs = m_gpRepMs = 0; m_gpFrames = 0;
++            m_rdRepMs = 0;
++            m_rdT0 = now; m_rdNFrames = m_rdNMove = m_rdNCut = m_rdNOps = m_rdNRepro = m_rdNSnap = m_rdNPub = m_rdNNoBuf = 0;
++            m_rdNObjB = m_rdNMatch = m_rdNRej = m_rdNStamp = m_rdNStampMiss = m_rdNStill = m_rdNMid = m_rdNRejMove = m_rdNPair = m_rdNFollow = 0;
++        }
++    }
 +    VkPipeline m_lastPipe = VK_NULL_HANDLE;
 +    RStats m_rs;
 +    std::unordered_map<uint64_t, VkPipeline> m_pipes;
@@ -3430,10 +4425,10 @@ index 0000000000000000000000000000000000000000..d18d48e7ebdbfa24251a7be978056fe4
 +    VkPipelineCache m_pcache = VK_NULL_HANDLE;
 diff --git a/ps2xRuntime/src/lib/gs/gs_vk_vram.inl b/ps2xRuntime/src/lib/gs/gs_vk_vram.inl
 new file mode 100644
-index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb1690997ac78
+index 0000000000000000000000000000000000000000..ab0998008894a2cd66f3daa5dbaa55e29ad4a01d
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_vk_vram.inl
-@@ -0,0 +1,1163 @@
+@@ -0,0 +1,1319 @@
 +// Vulkan PS2 VRAM mirror (Phase 3 step 2), #included by gs_vk_backend.cpp inside its anonymous namespace.
 +// 4 MB device-local buffer = GS local memory. Host->local uploads are swizzled on the GPU by gs_vk_swizzle.comp;
 +// an "own" buffer (same size) records which bits were last written by an upload. Draws, clears, local->local
@@ -3612,7 +4607,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        }
 +        fontRecordUpload();
 +        barrier();
-+        submitWait();
++        (m_swWhy = 1, submitWait());
 +        m_ok = true;
 +        renderInit();
 +        std::fprintf(stderr, "[gs:vk] VRAM mirror ready (4 MB, compute swizzle, lut %zu entries, check every %u presents)\n", m_lut.size(), m_checkEvery);
@@ -3726,7 +4721,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        waitInFlight();
 +        flushTxLocked(false);
 +        endRenderingLocked();
-+        if (m_begun) submitWait();
++        if (m_begun) (m_swWhy = 2, submitWait());
 +        n = std::min(n, static_cast<size_t>(kVram));
 +        m_stageUsed = stageLo();
 +        if (n > stageCap() || !m_stageMap) return;
@@ -3743,7 +4738,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        m_lastDrawKey = ~0ull;
 +        m_ownedSinceDraw = true;
 +        m_drawLog.clear();
-+        submitWait();
++        (m_swWhy = 3, submitWait());
 +        // GPU idle: drop boot colour/depth images so present cannot keep a
 +        // stale FBP-0 target (display is often a different PSM than draws).
 +        auto killT = [&](RTarget &rt) {
@@ -3785,6 +4780,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        if (!m_begun && !check)
 +        {
 +            m_stageUsed = stageLo();
++            if (m_rdOn) rdEndFrameLocked(2);
 +            return;
 +        }
 +        ensureCompute();
@@ -3802,10 +4798,21 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        const bool prevPres = async && m_presHave;
 +        const uint32_t prevW = m_presW, prevH = m_presH;
 +        const void *prevMap = m_presMapB[m_presCur ^ 1u];
-+        if (async) submitAsync(); else submitWait();
++        rdGpMarkLocked(3);
++        if (async) submitAsync(); else (m_swWhy = 4, submitWait());
 +        if (m_d2pending) dump2bc0FlushLocked();
-+        if (async && prevPres) waitSlot(m_slot); // two slots: the previous frame (which wrote prevMap) is in this slot now
++        // PS2X_VK_LAZYPRES=1 (RD only): do not block on the previous frame's fence right after this submit. If it is
++        // not done yet, this endFrame hands out no normal frame (the RD sets carry the image) and the RD set is
++        // published when that slot is waited anyway (next begin).
++        static const bool s_lazyPres = [] { const char *e = std::getenv("PS2X_VK_LAZYPRES"); return e && *e == '1'; }();
++        bool deferPres = false;
++        if (async && prevPres)
++        {
++            if (s_lazyPres && m_rdOn && m_pendB[m_slot] && vkGetFenceStatus(m_dev, m_fenceB[m_slot]) != VK_SUCCESS) { deferPres = true; ++m_pDefer; }
++            else { m_wWhy = 2; waitSlot(m_slot); m_wWhy = 0; } // two slots: the previous frame (which wrote prevMap) is in this slot now
++        }
 +        m_presHave = havePres; m_presW = pw; m_presH = ph;
++        if (m_rdOn) rdEndFrameLocked(async ? 1 : 0);
 +        m_stageUsed = stageLo();
 +        m_ringUsed = ringLo();
 +        if (async)
@@ -3814,16 +4821,18 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +            static const bool s_profA = std::getenv("PS2X_VK_PROF") != nullptr;
 +            if (s_profA && m_rFrames % 300u == 0u)
 +            {
-+                std::fprintf(stderr, "[gs:vk:prof] per frame (async): submits %.2f (kicks %.2f) wait %.2f ms | lock held %.2f ms, copy %.2f ms, draw lock wait %.2f ms | hi-res tiles: caps %llu matches %llu draws %llu\n", m_pSubs / 300.0, m_pKicks / 300.0, m_pWaitMs / 300.0, m_pHeldMs / 300.0, m_pCopyMs / 300.0, m_pLockMs / 300.0,
++                std::fprintf(stderr, "[gs:vk:prof] per frame (async): submits %.2f (kicks %.2f) wait %.2f ms defer %llu l2hasync %llu [by inflight %.2f pres %.2f begin %.2f subwait %.2f (n %llu) rd %.2f other %.2f] | lock held %.2f ms, copy %.2f ms, draw lock wait %.2f ms | hi-res tiles: caps %llu matches %llu draws %llu\n", m_pSubs / 300.0, m_pKicks / 300.0, m_pWaitMs / 300.0, (unsigned long long)m_pDefer, (unsigned long long)m_pL2hAsync, m_pWaitBy[1] / 300.0, m_pWaitBy[2] / 300.0, m_pWaitBy[3] / 300.0, m_pWaitBy[4] / 300.0, (unsigned long long)m_pSubWait, m_pWaitBy[5] / 300.0, m_pWaitBy[0] / 300.0, m_pHeldMs / 300.0, m_pCopyMs / 300.0, m_pLockMs / 300.0,
 +                             (unsigned long long)m_pImpCaps, (unsigned long long)m_pImpMatch, (unsigned long long)m_pImpHits);
 +                m_pImpCaps = m_pImpMatch = m_pImpHits = 0;
-+                m_pSubs = 0; m_pKicks = 0; m_pWaitMs = 0; m_pHeldMs = 0; m_pCopyMs = 0; m_pLockMs = 0;
++                m_pSubs = 0; m_pKicks = 0; m_pWaitMs = 0; m_pDefer = 0; m_pL2hAsync = 0; m_pSubWait = 0; for (double &x : m_pWaitBy) x = 0;
++                { std::string sw; char b[64]; for (int q = 0; q < 16; ++q) if (m_pSwN[q]) { std::snprintf(b, sizeof(b), " %d:%llu/%.2fms", q, (unsigned long long)m_pSwN[q], m_pSwMs[q] / 300.0); sw += b; }
++                  std::fprintf(stderr, "[gs:vk:sw] per 300 frames:%s\n", sw.c_str()); for (int q = 0; q < 16; ++q) { m_pSwN[q] = 0; m_pSwMs[q] = 0; } } m_pHeldMs = 0; m_pCopyMs = 0; m_pLockMs = 0;
 +            }
 +            // vk17: the previous frame's readback buffer is only rewritten by the next endFrame (this thread), so the
 +            // copy runs after the lock is released and no longer blocks the GS stage's draws (4x: ~18 MB per frame).
 +            m_pHeldMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - eft0).count();
 +            lk.unlock();
-+            if (prevPres && vkPix)
++            if (prevPres && vkPix && !deferPres)
 +            {   // one pass from (cached) readback memory, alpha forced to 255
 +                const auto ct0 = std::chrono::steady_clock::now();
 +                const size_t n = static_cast<size_t>(prevW) * prevH;
@@ -3832,6 +4841,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +                uint32_t *d32 = reinterpret_cast<uint32_t *>(vkPix->data());
 +                for (size_t i = 0; i < n; ++i) d32[i] = s32[i] | 0xFF000000u;
 +                *vkW = prevW; *vkH = prevH;
++                presSpikeCheck(s32, prevW, prevH);
 +                m_pCopyMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ct0).count();
 +            }
 +            return;
@@ -4077,7 +5087,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        const uint64_t dB = static_cast<uint64_t>(c.bitbltbuf.dbp) * 256u, dE = dB + static_cast<uint64_t>(dbw) * 64u * (c.trxpos.dsay + rrh) * texBits(c.bitbltbuf.dpsm) / 8u;
 +        preUploadLocked(sB, sE);
 +        preUploadLocked(dB, dE);
-+        if (m_stageUsed + alloc > stageHi()) { if (m_begun) submitWait(); m_stageUsed = stageLo(); }
++        if (m_stageUsed + alloc > stageHi()) { if (m_begun) (m_swWhy = 5, submitWait()); m_stageUsed = stageLo(); }
 +        ensureCompute();
 +        PC pc{};
 +        pc.ioBitBase = static_cast<uint32_t>(m_stageUsed / 4u);
@@ -4129,7 +5139,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        const uint64_t sB = static_cast<uint64_t>(c.bitbltbuf.sbp) * 256u, sE = sB + static_cast<uint64_t>(sbw) * 64u * (c.trxpos.ssay + rrh) * texBits(c.bitbltbuf.spsm) / 8u;
 +        if (m_txActive && m_txBytes.size() > m_txFlushedBytes) { endRenderingLocked(); flushTxLocked(false); }
 +        preUploadLocked(sB, sE);
-+        if (m_stageUsed + alloc > stageHi()) { if (m_begun) submitWait(); m_stageUsed = stageLo(); }
++        if (m_stageUsed + alloc > stageHi()) { if (m_begun) (m_swWhy = 6, submitWait()); m_stageUsed = stageLo(); }
 +        ensureCompute();
 +        const uint32_t at = m_stageUsed;
 +        PC pc{};
@@ -4148,10 +5158,41 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        barrier(true);
 +        m_stageUsed += static_cast<uint32_t>(alloc);
 +        ++m_dispatches;
-+        submitWait();
++        { static const bool s_l2hLog = std::getenv("PS2X_VK_L2HLOG") != nullptr; static int s_l2hN = 0;
++          if (s_l2hLog && s_l2hN++ < 40) std::fprintf(stderr, "[gs:vk:l2h] f%llu sbp %x sbw %u psm %x pos %u,%u size %ux%u\n", (unsigned long long)m_rFrames, c.bitbltbuf.sbp, c.bitbltbuf.sbw, c.bitbltbuf.spsm, c.trxpos.ssax, c.trxpos.ssay, rrw, rrh); }
++        {
++            // PS2X_RD_L2HASYNC (RD default on, =0 off; two slots): a GS -> host read must otherwise wait for the whole GPU queue,
++            // including the previous frame's in-between replays (~2.4 ms per frame on dump_4690, the game reads a
++            // 64x64 target every other frame). Serve the last completed result of the same rect instead (one or two
++            // frames old) and let this one complete with its slot; first use of a rect stays synchronous.
++            static const bool s_l2hAsync = [] { const char *e = std::getenv("PS2X_RD_L2HASYNC"); return !(e && *e == '0'); }(); // RD default on; =0 off
++            uint64_t sig = 0;
++            if ((c.bitbltbuf.sbp & 31u) == 0u) { auto it = m_l2hSig.find(c.bitbltbuf.sbp >> 5); if (it != m_l2hSig.end()) { sig = it->second; m_l2hSig.erase(it); } }
++            m_l2hLastSig = sig;
++            const uint64_t key = sig * 0xC2B2AE3D27D4EB4Full ^ (static_cast<uint64_t>(c.bitbltbuf.sbp) << 48) ^ (static_cast<uint64_t>(c.bitbltbuf.sbw) << 40) ^ (static_cast<uint64_t>(c.bitbltbuf.spsm) << 32) ^
++                                 (static_cast<uint64_t>(c.trxpos.ssax) << 22) ^ (static_cast<uint64_t>(c.trxpos.ssay) << 12) ^ (static_cast<uint64_t>(rrw) << 6) ^ rrh;
++            m_l2hTrack = s_l2hAsync && m_rdOn && m_two;
++            m_l2hLastKey = key;
++            auto ci = m_l2hMap.find(key);
++            if (m_l2hTrack && sig && !m_l2hP[m_slot].on && ci != m_l2hMap.end() && ci->second.size() == n)
++            {
++                m_l2hP[m_slot] = {true, at, static_cast<uint32_t>(n), key, ++m_l2hSeq};
++                out = ci->second;
++                m_l2hRet[m_slot] = out;
++                ++m_pL2hAsync;
++                if (impSlot >= 0) m_imp[impSlot].hash = fnv(out.data(), out.size() * 4u);
++                return true; // m_stageUsed stays past this rect until the slot completes
++            }
++        }
++        (m_swWhy = 7, submitWait());
 +        out.resize(static_cast<size_t>(n));
 +        std::memcpy(out.data(), static_cast<const uint8_t *>(m_stageMap) + at, static_cast<size_t>(n) * 4u);
 +        if (impSlot >= 0) m_imp[impSlot].hash = fnv(out.data(), out.size() * 4u);
++        if (m_l2hTrack && m_l2hLastSig)
++        {   // seed the async cache with this synchronous result
++            if (m_l2hMap.size() > 64) m_l2hMap.clear();
++            m_l2hMap[m_l2hLastKey] = out; ++m_l2hSeq;
++        }
 +        if (const char *td = std::getenv("PS2X_VK_TRACEDUMP"); td && m_traceFrame && m_rFrames + 1 >= m_traceFrame && m_rFrames + 1 < m_traceFrame + 8)
 +        {   // debug: GS -> host bytes in the trace window
 +            char path[512]; std::snprintf(path, sizeof(path), "%s/l2h_%llu_%x_%ux%u.bin", td, (unsigned long long)(m_rFrames + 1), c.bitbltbuf.sbp, rrw, rrh);
@@ -4189,7 +5230,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +                std::fprintf(stderr, "[gs:vk:tx] f%llu dbp %x dbw %u dpsm %x y %u h %u\n", (unsigned long long)(m_rFrames + 1), m_tx.bitbltbuf.dbp, m_tx.bitbltbuf.dbw, m_tx.bitbltbuf.dpsm, m_tx.trxpos.dsay, rrh);
 +            if (m_stageUsed + alloc > stageHi())
 +            {
-+                if (m_begun) submitWait();
++                if (m_begun) (m_swWhy = 8, submitWait());
 +                m_stageUsed = stageLo();
 +            }
 +            if (alloc <= stageCap())
@@ -4352,7 +5393,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +    VkCommandBuffer m_cmdB[2]{};
 +    VkFence m_fenceB[2]{};
 +    bool m_pendB[2]{};
-+    uint32_t m_slot = 0;
++    uint32_t m_slot = 0; uint64_t m_pDefer = 0, m_pSubWait = 0; uint32_t m_wWhy = 0; double m_pWaitBy[8]{}; uint32_t m_swWhy = 0; double m_pSwMs[16]{}; uint64_t m_pSwN[16]{};
 +    bool m_two = false;
 +    uint32_t stageLo() const { return m_two ? m_slot * (kStaging / 2u) : 0u; }
 +    uint32_t stageHi() const { return m_two ? stageLo() + kStaging / 2u : kStaging; }
@@ -4362,11 +5403,114 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        if (!m_pendB[i]) return;
 +        const auto pt0 = std::chrono::steady_clock::now();
 +        vkWaitForFences(m_dev, 1, &m_fenceB[i], VK_TRUE, UINT64_MAX);
-+        m_pWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count();
++        { const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count(); m_pWaitMs += wms; m_pWaitBy[m_wWhy & 7u] += wms; }
 +        vkResetFences(m_dev, 1, &m_fenceB[i]);
 +        m_pendB[i] = false;
 +        m_inFlight = m_pendB[0] || m_pendB[1];
 +        probePrint();
++        rdSlotDoneLocked(i);
++        l2hSlotDoneLocked(static_cast<int>(i));
++    }
++    std::unordered_map<uint64_t, std::vector<uint32_t>> m_l2hMap; std::unordered_map<uint32_t, uint64_t> m_l2hSig; bool m_l2hTrack = false; uint64_t m_l2hLastSig = 0, m_l2hLastKey = 0, m_pL2hAsync = 0;
++    struct L2hPend { bool on; uint32_t at, n; uint64_t key, seq; };
++    L2hPend m_l2hP[2]{}; uint64_t m_l2hSeq = 0, m_l2hCmpN = 0, m_l2hCmpDiff = 0, m_l2hCmpAny = 0; std::vector<uint32_t> m_l2hRet[2];
++    void l2hSlotDoneLocked(int i)
++    {
++        L2hPend &p = m_l2hP[i];
++        if (!p.on) return;
++        p.on = false;
++        std::vector<uint32_t> &d = m_l2hMap[p.key];
++        d.resize(p.n);
++        std::memcpy(d.data(), static_cast<const uint8_t *>(m_stageMap) + p.at, static_cast<size_t>(p.n) * 4u);
++        static const bool s_cmp = std::getenv("PS2X_RD_L2HCMP") != nullptr;
++        if (s_cmp && m_l2hRet[i].size() == d.size())
++        {   // how far the served (older) result is from the real one
++            size_t diff = 0; for (size_t k = 0; k < d.size(); ++k) diff += d[k] != m_l2hRet[i][k];
++            ++m_l2hCmpN; m_l2hCmpDiff += diff; if (diff) ++m_l2hCmpAny;
++            if (m_l2hCmpN % 50u == 0u) std::fprintf(stderr, "[gs:vk:l2hasync] %llu served, %llu differed, mean %.1f of %zu words, keys %zu\n", (unsigned long long)m_l2hCmpN, (unsigned long long)m_l2hCmpAny, double(m_l2hCmpDiff) / m_l2hCmpN, d.size(), m_l2hMap.size());
++        }
++    }
++    // PS2X_VK_SPIKE=1: cheap one-off-frame detector on the normal (RD off) present readback. 32x18 luma signature per
++    // distinct presented frame; a frame that differs from both neighbours (>15% of cells) while they agree (<3%) is
++    // logged with the frame counter. PS2X_VK_SPIKEDUMP=dir writes a 3-frame grey strip (first 4 spikes).
++    struct PresSig { float v[576]; std::vector<uint8_t> th; uint64_t f; double t; };
++    PresSig m_psig[3]{}; int m_psigN = 0; uint64_t m_pSpikes = 0;
++    struct PRing { uint64_t f = 0; std::vector<uint8_t> th; }; PRing m_pring[8]; uint64_t m_pringN = 0;
++    void presRingDump(const char *path)
++    {
++        if (FILE *f = std::fopen(path, "wb"))
++        {
++            std::fprintf(f, "P5\n%u %u\n255\n", 240u * 8u, 168u);
++            std::vector<uint8_t> line(240u * 8u, 0);
++            for (uint32_t y = 0; y < 168u; ++y)
++            {
++                for (uint64_t j = 0; j < 8; ++j)
++                {
++                    const uint64_t idx = m_pringN >= 8 ? m_pringN - 8 + j : j;
++                    const auto &t = m_pring[idx % 8].th;
++                    if (t.size() == 240u * 168u) std::memcpy(&line[j * 240u], &t[y * 240u], 240u);
++                }
++                std::fwrite(line.data(), 1, line.size(), f);
++            }
++            std::fclose(f);
++            std::string fs; char b[32]; for (uint64_t j = 0; j < 8 && j < m_pringN; ++j) { std::snprintf(b, sizeof(b), " f%llu", (unsigned long long)m_pring[(m_pringN - 8 + j) % 8].f); fs += b; }
++            std::fprintf(stderr, "[vk:pring] %s:%s\n", path, fs.c_str());
++        }
++    }
++    void presSpikeCheck(const uint32_t *px, uint32_t w, uint32_t h)
++    {
++        static const bool on = std::getenv("PS2X_VK_SPIKE") != nullptr;
++        static const char *dd = std::getenv("PS2X_VK_SPIKEDUMP");
++        if (!on || w < 64 || h < 36) return;
++        float sig[576];
++        for (int cy = 0; cy < 18; ++cy)
++            for (int cx = 0; cx < 32; ++cx)
++            {
++                const uint32_t x0 = (cx * 2u + 1u) * w / 64u, y0 = (cy * 2u + 1u) * h / 36u; float acc = 0;
++                for (uint32_t dy = 0; dy < 4; ++dy) for (uint32_t dx = 0; dx < 4; ++dx)
++                { const uint32_t p = px[static_cast<size_t>(std::min(y0 + dy, h - 1)) * w + std::min(x0 + dx, w - 1)]; acc += 0.299f * (p & 255u) + 0.587f * ((p >> 8) & 255u) + 0.114f * ((p >> 16) & 255u); }
++                sig[cy * 32 + cx] = acc / 16.0f;
++            }
++        auto diff = [](const float *a, const float *b) { int n = 0; for (int c = 0; c < 576; ++c) n += std::fabs(a[c] - b[c]) > 30.0f; return n / 576.0f; };
++        if (m_psigN > 0)
++        {   // drop repeats of the same game frame
++            const PresSig &last = m_psig[(m_psigN - 1) % 3];
++            float s = 0; for (int c = 0; c < 576; ++c) s += std::fabs(last.v[c] - sig[c]);
++            if (s / 576.0f < 0.05f) return;
++        }
++        PresSig &g = m_psig[m_psigN % 3];
++        std::memcpy(g.v, sig, sizeof(sig)); g.f = m_rFrames;
++        g.t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++        if (dd) { g.th.resize(480u * 336u); for (uint32_t y = 0; y < 336u; ++y) for (uint32_t x = 0; x < 480u; ++x) { const uint32_t p = px[static_cast<size_t>(y * h / 336u) * w + x * w / 480u]; g.th[y * 480u + x] = static_cast<uint8_t>(((p & 255u) * 77 + ((p >> 8) & 255u) * 150 + ((p >> 16) & 255u) * 29) >> 8); } }
++        if (std::getenv("PS2X_VK_PRING"))
++        {   // ring of the last 8 distinct presented frames (240x168 grey), dumped when the RD detector fires
++            auto &r = m_pring[m_pringN % 8]; r.f = m_rFrames; r.th.resize(240u * 168u);
++            for (uint32_t y = 0; y < 168u; ++y) for (uint32_t x = 0; x < 240u; ++x) { const uint32_t p = px[static_cast<size_t>(y * h / 168u) * w + x * w / 240u]; r.th[y * 240u + x] = static_cast<uint8_t>(((p & 255u) * 77 + ((p >> 8) & 255u) * 150 + ((p >> 16) & 255u) * 29) >> 8); }
++            ++m_pringN;
++        }
++        ++m_psigN;
++        if (m_psigN % 300 == 0) std::fprintf(stderr, "[vk:spike] %d distinct frames checked, %llu spikes, f%llu\n", m_psigN, (unsigned long long)m_pSpikes, (unsigned long long)m_rFrames);
++        if (m_psigN < 3) return;
++        const PresSig &a = m_psig[(m_psigN - 3) % 3], &b = m_psig[(m_psigN - 2) % 3], &c = m_psig[(m_psigN - 1) % 3];
++        const float fab = diff(b.v, a.v), fbc = diff(b.v, c.v), fac = diff(a.v, c.v);
++        static const float thr = std::getenv("PS2X_VK_SPIKE_THR") ? std::strtof(std::getenv("PS2X_VK_SPIKE_THR"), nullptr) : 0.07f;
++        if (fab > thr && fbc > thr && fac < 0.03f)
++        {
++            ++m_pSpikes;
++            std::fprintf(stderr, "[vk:spike] f%llu frac %.2f/%.2f (neighbours %.2f) dt %.1f/%.1f ms total %llu t %lld\n", (unsigned long long)b.f, fab, fbc, fac, (b.t - a.t) * 1e3, (c.t - b.t) * 1e3, (unsigned long long)m_pSpikes, (long long)(b.t * 1e3));
++            ::ps2xDbgKickDump();
++            if (dd && m_pSpikes <= 4 && a.th.size() && b.th.size() && c.th.size())
++            {
++                char path[600]; std::snprintf(path, sizeof(path), "%s/vkspike_%llu.pgm", dd, (unsigned long long)m_pSpikes);
++                if (FILE *f = std::fopen(path, "wb"))
++                {
++                    std::fprintf(f, "P5\n%u %u\n255\n", 1440u, 336u);
++                    std::vector<uint8_t> line(1440u);
++                    for (uint32_t y = 0; y < 336u; ++y) { for (int j = 0; j < 3; ++j) { const auto &t = j == 0 ? a.th : j == 1 ? b.th : c.th; std::memcpy(&line[j * 480u], &t[y * 480u], 480u); } std::fwrite(line.data(), 1, 1440u, f); }
++                    std::fclose(f);
++                }
++            }
++        }
 +    }
 +    void waitAllLocked() { waitSlot(m_slot ^ 1u); waitSlot(m_slot); }
 +    // Called first by every locked entry point. One slot: wait for the submitted frame (as before). Two slots: only
@@ -4376,7 +5520,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +    {
 +        if (!m_inFlight) return;
 +        if (!m_two) { waitAllLocked(); return; }
-+        if (!m_begun) waitSlot(m_slot);
++        if (!m_begun) { m_wWhy = 1; waitSlot(m_slot); m_wWhy = 0; }
 +    }
 +    void submitAsync()
 +    {
@@ -4444,7 +5588,12 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        // at scale > 1). PS2X_VK_FRAMES=1 already serializes this. Wait for
 +        // both slots before recording a new frame. Same-frame kickLocked()
 +        // overlap is unchanged.
-+        waitAllLocked();
++        // PS2X_RD (opt-in) overlaps frames: wait only for this slot's previous use (two frames back), so the GPU runs
++        // the previous frame (and its in-between replays) while this one is recorded. GPU order is kept by the queue
++        // and the barrier below. PS2X_VK_OVERLAP=0/1 forces it off/on; without PS2X_RD the full wait stays.
++        static const int s_ovEnv = std::getenv("PS2X_VK_OVERLAP") && std::getenv("PS2X_VK_OVERLAP")[0] ? (std::getenv("PS2X_VK_OVERLAP")[0] == '1' ? 1 : 0) : -1;
++        const bool overlap = s_ovEnv == 1 || (s_ovEnv < 0 && m_rdOn);
++        m_wWhy = 3; if (overlap && m_two) waitSlot(m_slot); else waitAllLocked(); m_wWhy = 0;
 +        if (m_two) m_cmd = m_cmdB[m_slot]; // after a kick m_cmd was one of the slot's kick buffers
 +        m_kickIdx = 0; m_kickBatches = 0;
 +        vkResetCommandBuffer(m_cmd, 0);
@@ -4453,6 +5602,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        vkBeginCommandBuffer(m_cmd, &bb);
 +        m_begun = true;
 +        if (m_two) barrier(); // same-slot leftover after kicks; other slot is idle after waitAllLocked()
++        rdGpBeginLocked();
 +    }
 +    void barrier(bool toHost = false)
 +    {
@@ -4465,7 +5615,7 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +    }
 +    void submitWait()
 +    {
-+        waitAllLocked();
++        ++m_pSubWait; m_wWhy = 4; waitAllLocked(); m_wWhy = 0;
 +        if (!m_begun) return;
 +        endRenderingLocked();
 +        vkEndCommandBuffer(m_cmd);
@@ -4479,10 +5629,11 @@ index 0000000000000000000000000000000000000000..702af16b41900c97953328ba550bb169
 +        if (vkQueueSubmit(m_q, 1, &si, m_fence) == VK_SUCCESS)
 +        {
 +            vkWaitForFences(m_dev, 1, &m_fence, VK_TRUE, UINT64_MAX);
-+            m_pWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count();
++            { const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count(); m_pWaitMs += wms; m_pWaitBy[m_wWhy & 7u] += wms; m_pSwMs[m_swWhy & 15u] += wms; ++m_pSwN[m_swWhy & 15u]; m_swWhy = 0; }
 +            vkResetFences(m_dev, 1, &m_fence);
 +            probePrint();
 +        }
++        l2hSlotDoneLocked(0); l2hSlotDoneLocked(1);
 +        m_inFlight = m_pendB[0] || m_pendB[1];
 +        m_begun = false;
 +        m_clutPending = 0;
@@ -5067,4 +6218,98 @@ index 0000000000000000000000000000000000000000..9e1576659a18422b2c5071d1c4d7c97c
 +        }
 +        io[pc.ioBitBase + i] = v;
 +    }
++}
+diff --git a/ps2xRuntime/src/lib/gs/shaders/gs_vk_draw_rd.vert b/ps2xRuntime/src/lib/gs/shaders/gs_vk_draw_rd.vert
+new file mode 100644
+index 0000000000000000000000000000000000000000..aeeee8e2f45a5bc80f8fe6b63e4654c5699d06e1
+--- /dev/null
++++ b/ps2xRuntime/src/lib/gs/shaders/gs_vk_draw_rd.vert
+@@ -0,0 +1,88 @@
++#version 450
++// PS2X_RD=1 variant of gs_vk_draw.vert (camera-only re-render of in-between frames, off by default).
++// Same inputs/outputs; a second push range (offset 128) carries a view-space delta transform. mode 1 re-projects a
++// 3D vertex: view w from q (= 1/w, STQ) or from Z (z = K/w), back-project with fx/fy around the centre, apply R|T,
++// project again; z and STQ scale by w/w' (both are 1/w quantities). mode 0 passes through (real draws, 2D, HUD).
++layout(location = 0) in vec4 inPos;
++layout(location = 1) in vec4 inColor;
++layout(location = 2) in vec4 inStq;
++layout(location = 3) in vec4 inRect;
++layout(location = 5) in vec4 inPrevPos; // stream 1: the matched previous-frame vertex (mode 2), else this vertex
++layout(location = 6) in vec4 inPrevStq;
++layout(location = 7) in vec4 inPairStq; // stream 2: the perspective layer drawn over the same mesh (q = 1 layers), else this vertex
++layout(location = 4) flat out vec4 vRect;
++layout(location = 0) noperspective out vec4 vColor;
++layout(location = 1) flat out vec4 vColorFlat;
++layout(location = 2) noperspective out vec3 vStq;
++layout(location = 3) noperspective out float vFog;
++layout(location = 5) noperspective out float vZ;
++layout(push_constant) uniform PC { uint pc[32]; vec4 rd0; vec4 rd1; vec4 r0; vec4 r1; vec4 r2; vec4 q0; vec4 q1; vec4 q2; } p;
++// rd0 = (mode, fx, fy, K)  rd1 = (cx, cy, qeps, t)  r0..r2 = rows of [R | T] (this view -> in-between view)
++// q0..q2 = previous frame's view -> this view. mode 2 (objects): the vertex moves from its matched previous-frame
++// position (moved into this view) to this one by t before the camera delta; jumps over 48 px stay put.
++invariant gl_Position;
++void main()
++{
++    vec2 size = vec2(uintBitsToFloat(p.pc[0]), uintBitsToFloat(p.pc[1]));
++    vec2 xy = inPos.xy;
++    float z = inPos.z;
++    vec3 stq = inStq.xyz;
++    if (p.rd0.x > 0.5)
++    {
++        float q = inStq.z;
++        float qeps = abs(p.rd1.z);
++        bool persp = q > 0.0 && abs(q - 1.0) > qeps;
++        // a q = 1 layer paired with a perspective layer over the same mesh (rd1.z < 0) takes that layer's 1/q, so both
++        // layers move together; otherwise depth from z with the frame's measured scale K
++        float w = persp ? 1.0 / q : (p.rd1.z < 0.0 && inPairStq.z > 0.0) ? 1.0 / inPairStq.z : p.rd0.w / max(z, 1.0);
++        vec3 v = vec3((xy.x - p.rd1.x) / p.rd0.y * w, (xy.y - p.rd1.y) / p.rd0.z * w, w);
++        if (p.rd0.x > 3.5)
++        {   // mode 4 (follower): this frame's vertex moved back along the matched neighbour's mean motion (q0.xy)
++            gl_Position = vec4((xy - (1.0 - p.rd1.w) * p.q0.xy) / size * 2.0 - 1.0, 0.0, 1.0);
++            gl_PointSize = 1.0;
++            vColor = inColor; vColorFlat = inColor; vStq = stq; vFog = inPos.w; vZ = z; vRect = inRect;
++            return;
++        }
++        if (p.rd0.x > 2.5 && distance(inPrevPos.xy, xy) < 96.0)
++        {   // mode 3 (matched objects): straight screen-space blend from the previous frame's vertex to this one. Depth-
++            // free, so q = 1 meshes with their own z scale (characters) neither lag nor ride high against the camera
++            gl_Position = vec4(mix(inPrevPos.xy, xy, p.rd1.w) / size * 2.0 - 1.0, 0.0, 1.0);
++            gl_PointSize = 1.0;
++            vColor = inColor; vColorFlat = inColor; vStq = stq; vFog = inPos.w; vZ = mix(inPrevPos.z, z, p.rd1.w); vRect = inRect;
++            return;
++        }
++        if (p.rd0.x > 1.5)
++        {
++            float qp = inPrevStq.z;
++            float wp = (qp > 0.0 && abs(qp - 1.0) > qeps) ? 1.0 / qp : (persp ? p.rd0.w : z * w) / max(inPrevPos.z, 1.0);
++            vec3 vp = vec3((inPrevPos.x - p.rd1.x) / p.rd0.y * wp, (inPrevPos.y - p.rd1.y) / p.rd0.z * wp, wp);
++            vec3 vq = vec3(dot(p.q0.xyz, vp) + p.q0.w, dot(p.q1.xyz, vp) + p.q1.w, dot(p.q2.xyz, vp) + p.q2.w);
++            if (vq.z > 0.05)
++            {
++                vec2 sq = vec2(p.rd1.x + p.rd0.y * vq.x / vq.z, p.rd1.y + p.rd0.z * vq.y / vq.z);
++                if (distance(sq, xy) < 96.0) v = mix(vq, v, p.rd1.w);
++            }
++        }
++        vec3 v2 = vec3(dot(p.r0.xyz, v) + p.r0.w, dot(p.r1.xyz, v) + p.r1.w, dot(p.r2.xyz, v) + p.r2.w);
++        if (v2.z < 0.05)
++        {
++            gl_Position = vec4(2.0, 2.0, 2.0, 0.0); // behind the camera: degenerate (whole prim clips away)
++            gl_PointSize = 1.0;
++            vColor = inColor; vColorFlat = inColor; vStq = stq; vFog = inPos.w; vZ = z; vRect = inRect;
++            return;
++        }
++        float k = w / v2.z;
++        xy = vec2(p.rd1.x + p.rd0.y * v2.x / v2.z, p.rd1.y + p.rd0.z * v2.y / v2.z);
++        z = z * k;
++        stq = vec3(stq.xy * k, stq.z * k);
++        if (!persp) stq = inStq.xyz; // q = 1 batches: keep (affine) texture coordinates
++    }
++    gl_Position = vec4(xy.x / size.x * 2.0 - 1.0, xy.y / size.y * 2.0 - 1.0, 0.0, 1.0);
++    gl_PointSize = 1.0;
++    vColor = inColor;
++    vColorFlat = inColor;
++    vStq = stq;
++    vFog = inPos.w;
++    vZ = z;
++    vRect = inRect;
 +}
