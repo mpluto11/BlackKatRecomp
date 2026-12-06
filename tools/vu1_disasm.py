@@ -36,7 +36,12 @@ def lower(l, i):
     if op == 0x01: return 'SQ.%s vf%d, %d(vi%d)' % (D(d), is_, s11, it)
     if op in (4, 5): return '%s vi%d, %d(vi%d)' % ('ILW' if op == 4 else 'ISW', it, s11, is_)
     if op in (8, 9): return '%s vi%d, vi%d, %d' % ('IADDIU' if op == 8 else 'ISUBIU', it, is_, ((l >> 10) & 0x7800) | imm)
-    if 0x10 <= op <= 0x1C: return '%s vi%d, vi%d, 0x%x' % ({0x10:'FCEQ',0x11:'FCSET',0x12:'FCAND',0x13:'FCOR',0x14:'FSEQ',0x15:'FSSET',0x16:'FSAND',0x17:'FSOR',0x18:'FMEQ',0x1a:'FMAND',0x1b:'FMOR',0x1c:'FCGET'}.get(op, 'F?'), it, is_, l & 0xFFFFFF)
+    if op in (0x10, 0x12, 0x13): return '%s vi1, 0x%06x' % ({0x10:'FCEQ',0x12:'FCAND',0x13:'FCOR'}[op], l & 0xFFFFFF)
+    if op == 0x11: return 'FCSET 0x%06x' % (l & 0xFFFFFF)
+    if op == 0x1C: return 'FCGET vi%d' % it
+    if op in (0x14, 0x16, 0x17): return '%s vi%d, 0x%03x' % ({0x14:'FSEQ',0x16:'FSAND',0x17:'FSOR'}[op], it, ((l >> 10) & 0x800) | imm)
+    if op == 0x15: return 'FSSET 0x%03x' % (((l >> 10) & 0x800) | imm)
+    if op in (0x18, 0x1A, 0x1B): return '%s vi%d, vi%d' % ({0x18:'FMEQ',0x1A:'FMAND',0x1B:'FMOR'}[op], it, is_)
     if op in (0x20, 0x21): return '%s %s' % ('B' if op == 0x20 else 'BAL vi%d,' % it, tgt)
     if op in (0x24, 0x25): return '%s vi%d' % ('JR' if op == 0x24 else 'JALR vi%d,' % it, is_)
     if op in (0x28, 0x29): return '%s vi%d, vi%d, %s' % ('IBEQ' if op == 0x28 else 'IBNE', it, is_, tgt)

@@ -24,6 +24,8 @@
 
 #include "mem_log.h"
 
+#include "host_platform.h"
+
 #include "ps2_runtime.h"
 
 #include <algorithm>
@@ -107,7 +109,7 @@ namespace
             const int n = std::fscanf(f, "%lu %lu", &size, &resident);
             std::fclose(f);
             if (n == 2)
-                return static_cast<double>(resident) * 4096.0 / (1024.0 * 1024.0);
+                return static_cast<double>(resident) * static_cast<double>(bkhost::pageSize()) / (1024.0 * 1024.0);
         }
 #endif
         return 0.0;
@@ -226,6 +228,11 @@ BlackkatMemLog::BlackkatMemLog(PS2Runtime &runtime)
 
 BlackkatMemLog::~BlackkatMemLog()
 {
+    finish();
+}
+
+void BlackkatMemLog::finish()
+{
     if (!m_impl)
         return;
     {
@@ -236,4 +243,5 @@ BlackkatMemLog::~BlackkatMemLog()
     if (m_impl->thread.joinable())
         m_impl->thread.join();
     m_impl->summary();
+    m_impl.reset();
 }

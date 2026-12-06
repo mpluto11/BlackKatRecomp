@@ -1212,6 +1212,7 @@ int main(int argc, char *argv[])
         }
 
         runtime.run();
+        memLog.finish(); // std::_Exit below skips destructors
         writePgoProfile();
         std::cout.flush();
         std::cerr.flush();

@@ -1,6 +1,6 @@
 import sys, os, struct, glob, collections
 d = sys.argv[1]
-files = sorted(glob.glob(os.path.join(d, '*.bin')))
+files = sorted(glob.glob(os.path.join(d, '*.bin')), key=lambda f: int(os.path.splitext(os.path.basename(f))[0]))  # NNNN.bin, may pass 9999
 CS = DS = 0x4000
 runs = []
 for f in files:
@@ -34,43 +34,52 @@ for r in fr:
 # static look at each program
 code = runs[-1]['code']
 def pair(i): lo, up = struct.unpack('<II', code[i*8:i*8+8]); return lo, up
+def count_pair(lo, up, c):
+    # Upper and lower op counts for one pair (branch targets are followed in static()).
+    op = up & 0x3F
+    code11 = ((up >> 6) & 0x1F) << 2 | (up & 3)
+    if (up & 0x7FF) == 0x2FF: c['up_nop'] += 1
+    elif op >= 0x3C:
+        if code11 in (0x08,0x09,0x0A,0x0B,0x21,0x23,0x29,0x0C,0x0D,0x0E,0x0F,0x25,0x27,0x2D): c['madd'] += 1
+        elif code11 in (0x18,0x19,0x1A,0x1B,0x1C,0x1E,0x2A): c['mul'] += 1
+        elif code11 in (0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17): c['itof/ftoi'] += 1
+        elif code11 == 0x1F: c['clip'] += 1
+        elif code11 == 0x2E: c['opmula'] += 1
+        else: c['add/sub'] += 1
+    elif op in (0x08,0x09,0x0A,0x0B,0x21,0x23,0x29,0x0C,0x0D,0x0E,0x0F,0x25,0x27,0x2D): c['madd'] += 1
+    elif op in (0x18,0x19,0x1A,0x1B,0x1C,0x1E,0x2A): c['mul'] += 1
+    elif op in (0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x1D,0x1F,0x2B,0x2F): c['max/mini'] += 1
+    elif op == 0x2E: c['opmsub'] += 1
+    else: c['add/sub'] += 1
+    if up >> 31: return   # I bit: the lower word is a float constant
+    lop = lo >> 25
+    l11 = lo & 0x7FF
+    if lo == 0 or (lo & 0xFE0007FF) == 0x8000033C and ((lo >> 11) & 0x3FF) == 0: c['lo_nop'] += 1
+    if lop == 0x40:
+        if l11 == 0x6FC: c['xgkick'] += 1
+        elif l11 in (0x3BC,): c['div'] += 1
+        elif l11 in (0x3BD, 0x3BE): c['sqrt'] += 1
+        elif l11 in (0x37C, 0x37E): c['lqi/lqd'] += 1
+        elif l11 in (0x37D, 0x37F): c['sqi/sqd'] += 1
+    elif lop == 0x00: c['lq'] += 1
+    elif lop == 0x01: c['sq'] += 1
+    elif lop in (0x04, 0x05): c['ilw/isw'] += 1
+    elif 0x10 <= lop <= 0x1C: c['flagtest'] += 1
+    elif lop in (0x24, 0x25): c['jr'] += 1
 def static(pc):
     seen = set(); todo = [pc // 8]; c = collections.Counter(); back = []
+    def delay_slot(i):
+        # The pair after an unconditional branch or an E bit runs too: count it, but follow nothing past it.
+        j = (i + 1) & 0x7FF
+        if j not in seen:
+            seen.add(j); count_pair(*pair(j), c)
     while todo:
         i = todo.pop() & 0x7FF
-        ended = False
         while i not in seen:
             seen.add(i); lo, up = pair(i)
-            op = up & 0x3F
-            code11 = ((up >> 6) & 0x1F) << 2 | (up & 3)
-            if (up & 0x7FF) == 0x2FF: c['up_nop'] += 1
-            elif op >= 0x3C:
-                if code11 in (0x08,0x09,0x0A,0x0B,0x21,0x23,0x29,0x0C,0x0D,0x0E,0x0F,0x25,0x27,0x2D): c['madd'] += 1
-                elif code11 in (0x18,0x19,0x1A,0x1B,0x1C,0x1E,0x2A): c['mul'] += 1
-                elif code11 in (0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17): c['itof/ftoi'] += 1
-                elif code11 == 0x1F: c['clip'] += 1
-                elif code11 == 0x2E: c['opmula'] += 1
-                else: c['add/sub'] += 1
-            elif op in (0x08,0x09,0x0A,0x0B,0x21,0x23,0x29,0x0C,0x0D,0x0E,0x0F,0x25,0x27,0x2D): c['madd'] += 1
-            elif op in (0x18,0x19,0x1A,0x1B,0x1C,0x1E,0x2A): c['mul'] += 1
-            elif op in (0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x1D,0x1F,0x2B,0x2F): c['max/mini'] += 1
-            elif op == 0x2E: c['opmsub'] += 1
-            else: c['add/sub'] += 1
-            ibit = up >> 31
-            if not ibit:
+            count_pair(lo, up, c)
+            if not up >> 31:
                 lop = lo >> 25
-                l11 = lo & 0x7FF
-                if lo == 0 or (lo & 0xFE0007FF) == 0x8000033C and ((lo >> 11) & 0x3FF) == 0: c['lo_nop'] += 1
-                if lop == 0x40:
-                    if l11 == 0x6FC: c['xgkick'] += 1
-                    elif l11 in (0x3BC,): c['div'] += 1
-                    elif l11 in (0x3BD, 0x3BE): c['sqrt'] += 1
-                    elif l11 in (0x37C, 0x37E): c['lqi/lqd'] += 1
-                    elif l11 in (0x37D, 0x37F): c['sqi/sqd'] += 1
-                elif lop == 0x00: c['lq'] += 1
-                elif lop == 0x01: c['sq'] += 1
-                elif lop in (0x04, 0x05): c['ilw/isw'] += 1
-                elif 0x10 <= lop <= 0x1C: c['flagtest'] += 1
                 if lop in (0x20, 0x21, 0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F):
                     imm = lo & 0x7FF
                     if imm & 0x400: imm -= 0x800
@@ -78,10 +87,9 @@ def static(pc):
                     todo.append(t)
                     if t <= i: back.append((t, i))
                     if lop == 0x20:   # unconditional: the delay slot, then the target only
-                        seen.add((i + 1) & 0x7FF); c['pairs'] += 0; break
-                elif lop in (0x24, 0x25): c['jr'] += 1
+                        delay_slot(i); break
             if up & 0x40000000:
-                seen.add((i + 1) & 0x7FF); ended = True; break
+                delay_slot(i); break
             i = (i + 1) & 0x7FF
     loops = sorted(set(back))
     inner = min((b - a + 1 for a, b in loops), default=0)

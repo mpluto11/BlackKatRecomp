@@ -59,7 +59,7 @@ Measured with `PS2X_VU1_DEPCHECK=1`: each run is first tried on a copy with part
 
 ## How much input is the same from frame to frame
 
-Each batch's unpacked input was fingerprinted over about three frames (5,200 runs, `tools/vu1_static_share.py`). Share of runs whose input came back in another frame: clipping draw 0x2C18 99.8%, 0x2460 / 0x0540 / 0x26F0 / 0x14D8 100%, 0x19D0 99%, 0x1EE0 73%, 0x1318 49%, 0x0BD8 47%, 0x2190 0%. Weighted by cycles: 80% of VU1's work is on batches whose vertex data does not change between frames.
+Each batch's unpacked input was fingerprinted over about three frames (5,200 runs, `tools/vu1_static_share.py`). Share of runs whose input came back in another frame: clipping draw 0x2C18 99.8%, 0x2460 / 0x0540 / 0x26F0 / 0x14D8 100%, 0x19D0 99%, 0x1EE0 73%, 0x1318 49%, 0x0BD8 47%, 0x2190 0%. Weighted by cycles: 80% of VU1's work is on batches whose vertex data does not change between frames. These shares are an upper bound: the script takes a batch's input to be the bytes that differ from the previous run's output, so data that VIF unpacks unchanged over what was already there is not seen, and two different inputs can look the same.
 
 ## One program read instruction by instruction: 0x0540
 

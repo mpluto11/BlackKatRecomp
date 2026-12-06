@@ -18,6 +18,9 @@ class BlackkatMemLog
 public:
     explicit BlackkatMemLog(PS2Runtime &runtime);
     ~BlackkatMemLog();
+    // Stops the sampler and prints the PEAKS line. Runs once; the destructor calls it too.
+    // Call it before std::_Exit, which skips destructors.
+    void finish();
     BlackkatMemLog(const BlackkatMemLog &) = delete;
     BlackkatMemLog &operator=(const BlackkatMemLog &) = delete;
 
